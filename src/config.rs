@@ -53,6 +53,7 @@ pub struct RtcConfig {
     pub(crate) pause_threshold: Duration,
     pub(crate) send_buffer_audio: usize,
     pub(crate) send_buffer_video: usize,
+    pub(crate) twcc_send_history: usize,
     pub(crate) sctp_max_buffered_amount: usize,
     pub(crate) sctp_max_message_size: u32,
     pub(crate) rtp_mode: bool,
@@ -745,6 +746,34 @@ impl RtcConfig {
         self.send_buffer_video
     }
 
+    /// Sets how many sent packets the transport-wide congestion control (TWCC) history keeps.
+    ///
+    /// Every sent RTP packet gets a record with its send time and size, which the bandwidth
+    /// estimation (BWE) matches against the TWCC feedback from the remote peer. Feedback for a
+    /// packet whose record is gone is ignored.
+    ///
+    /// A record has to last at least one round trip plus the remote peer's feedback interval.
+    /// At high packet rates on long round trips the default of 1000 records can run out first.
+    /// At 50 Mbit/s with packets of 1150 bytes, for example, 1000 records last about 184 ms.
+    /// Each record takes less than 100 bytes.
+    pub fn set_twcc_send_history(mut self, records: usize) -> Self {
+        self.twcc_send_history = records;
+        self
+    }
+
+    /// Returns the setting of [`Self::set_twcc_send_history()`].
+    ///
+    /// ```
+    /// # use str0m::Rtc;
+    /// let config = Rtc::builder();
+    ///
+    /// // Defaults to 1000.
+    /// assert_eq!(config.twcc_send_history(), 1000);
+    /// ```
+    pub fn twcc_send_history(&self) -> usize {
+        self.twcc_send_history
+    }
+
     /// Sets how many bytes the data channels can buffer for sending, summed over all channels.
     ///
     /// [`Channel::write()`][crate::channel::Channel::write()] does not accept a message (returns
@@ -996,6 +1025,7 @@ impl Default for RtcConfig {
             pause_threshold: Duration::from_millis(1500),
             send_buffer_audio: 50,
             send_buffer_video: 1000,
+            twcc_send_history: 1000,
             sctp_max_buffered_amount: crate::sctp::DEFAULT_MAX_BUFFERED_AMOUNT,
             sctp_max_message_size: crate::sctp::LOCAL_MAX_MESSAGE_SIZE,
             rtp_mode: false,
