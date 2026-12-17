@@ -4,8 +4,10 @@
 //! keepalives, and bursts of motion that need the whole link. An estimator that only grows with
 //! the acknowledged rate, and that cuts on every rise in delay, loses its estimate during the still
 //! periods and then starts each burst at a fraction of the link. This controller keeps its estimate
-//! across idle periods, ignores delay noise while the sender is nearly idle, and grows without
-//! probing, bounded by a multiple of the acknowledged rate that never lowers the estimate.
+//! across idle periods and ignores delay noise while the sender is nearly idle. It grows without
+//! sending probe packets, bounded by a multiple of the acknowledged rate that never lowers the
+//! estimate. After a shallow queue overflows, a separate limit holds the target near the delivered
+//! rate and rises as low-loss feedback arrives under load.
 //!
 //! Its signals are:
 //!
@@ -63,6 +65,8 @@ const ROUND_TRIP_WINDOW: Duration = Duration::from_secs(5);
 const SHALLOW_QUEUE_MS: f64 = 100.0;
 /// The smallest burst limit such loss cuts leave, two full packets.
 const MIN_BURST_BYTES: f64 = 2400.0;
+/// Time under load to probe from 90 to 110 percent of the delivered rate.
+const SHALLOW_RECOVERY: Duration = Duration::from_secs(2);
 
 /// Estimator state that decides how the delay target moves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,6 +74,30 @@ enum RateState {
     Increase,
     Hold,
     Decrease,
+}
+
+/// A short bottleneck queue can overflow before the delay detector reacts.
+/// Probe for more room only while traffic is using the current estimate.
+#[derive(Clone, Copy)]
+struct ShallowQueue {
+    burst_bytes: f64,
+    /// Delivery measured at the loss cut, zero if the cut predated the first rate sample.
+    delivered_bps: f64,
+    clean: Duration,
+}
+
+impl ShallowQueue {
+    /// Leave room for repairs. Restore ten percentage points per second
+    /// while feedback confirms that the extra traffic got through.
+    fn growth_limit(self) -> f64 {
+        self.delivered_bps * (0.90 + 0.10 * self.clean.as_secs_f64())
+    }
+
+    /// Allow a single burst to drain on a slow link. The pacer sends at
+    /// most 40 ms of data in one burst.
+    fn clean_delay_ms(self, target_bps: f64) -> f64 {
+        (self.burst_bytes * 8000.0 / target_bps).clamp(15.0, 40.0)
+    }
 }
 
 /// Bandwidth estimator for screen content, driven by transport-wide feedback.
@@ -98,10 +126,7 @@ pub(crate) struct ScreenContentEstimator {
     rate_state: RateState,
     /// Set by a cut and cleared after a calm period. It slows growth and tightens its cap.
     had_overuse: bool,
-    /// Set by a loss cut that came without a deep queue, and halved by each further one. Such a
-    /// bottleneck drops the end of a burst, so bursts stay below the limit and pacing stays
-    /// close to the estimate for good.
-    burst_limit: Option<f64>,
+    shallow_queue: Option<ShallowQueue>,
     was_idle: bool,
     idle_exit: Option<Instant>,
     /// Growth may double per second until then, after true idle on a clean path.
@@ -140,7 +165,7 @@ impl ScreenContentEstimator {
             round_trip: None,
             rate_state: RateState::Increase,
             had_overuse: false,
-            burst_limit: None,
+            shallow_queue: None,
             was_idle: false,
             idle_exit: None,
             fast_ramp_until: None,
@@ -169,11 +194,11 @@ impl ScreenContentEstimator {
     /// Pacing runs well above the estimate on a clean path, so a scene change leaves the pacer
     /// within a few milliseconds, and closer to it after and during a cut. Bursts stay small on
     /// long paths, where a burst sits in a shallow router queue for the whole round trip. A path
-    /// whose queue overflowed before it delayed packets much keeps the pacing of a cut, with
-    /// bursts below the learned limit.
+    /// that lost packets without a deep queue paces near its delivered rate and limits bursts
+    /// until busy, low-delay feedback shows that the path has more room.
     pub fn pacing(&self) -> (Bitrate, DataSize) {
         let target = self.target;
-        let close_pacing = self.is_overusing() || self.burst_limit.is_some();
+        let close_pacing = self.is_overusing() || self.shallow_queue.is_some();
         let (factor, floor) = if close_pacing {
             (1.25, 1_000_000.0)
         } else if self.had_overuse {
@@ -181,7 +206,13 @@ impl ScreenContentEstimator {
         } else {
             (2.5, 2_500_000.0)
         };
-        let rate = (target * factor).max(floor);
+        let mut rate = (target * factor).max(floor);
+        if let Some(queue) = self.shallow_queue {
+            // Keep draining frames at the delivered rate with room for timer jitter.
+            // A later capacity drop can invalidate that sample, so keep the usual
+            // post-cut ceiling.
+            rate = rate.max((1.08 * queue.delivered_bps).min(1.75 * target));
+        }
         let bytes_per_second = rate / 8.0;
         let long_path = self
             .round_trip
@@ -206,9 +237,9 @@ impl ScreenContentEstimator {
         };
         // A burst below 5 ms of the pacing rate would leave the pacer short of its rate whenever
         // its timer wakes late.
-        let limit = self
-            .burst_limit
-            .map_or(f64::MAX, |limit| limit.max(bytes_per_second * 0.005));
+        let limit = self.shallow_queue.map_or(f64::MAX, |queue| {
+            queue.burst_bytes.max(bytes_per_second * 0.005)
+        });
         let burst = burst.min(limit);
         (rate.into(), DataSize::bytes(burst as i64))
     }
@@ -309,7 +340,10 @@ impl ScreenContentEstimator {
         }
 
         if lost > 0 || late > 0 {
-            trace!(received, lost, late, "screen content feedback with missing packets");
+            trace!(
+                received,
+                lost, late, "screen content feedback with missing packets"
+            );
         }
         self.update_delay_target(now);
         self.update_loss_target(received, lost, now);
@@ -547,12 +581,17 @@ impl ScreenContentEstimator {
                 next = cap.max(self.delay_target);
             }
         }
+        // The sender spends the estimate on new frames. Holding their rate
+        // below delivery lets queued frames and repairs drain after a loss.
+        if let Some(queue) = self.shallow_queue.filter(|q| q.delivered_bps > 0.0) {
+            next = next.min(queue.growth_limit());
+        }
         self.delay_target = self.clamp(next);
         self.last_rate_update = Some(now);
     }
 
     fn update_loss_target(&mut self, received: u32, lost: u32, now: Instant) {
-        let Some((received, lost)) = self.loss_window.add(received, lost, now) else {
+        let Some((received, lost, elapsed)) = self.loss_window.add(received, lost, now) else {
             return;
         };
         let total = received + lost;
@@ -563,6 +602,21 @@ impl ScreenContentEstimator {
         let sparse = total < 15 || lost < 3;
         if !sparse || loss_rate < 0.02 {
             self.loss_rate = loss_rate;
+        }
+
+        let queue_ms = self.queue_ms();
+        if let Some(queue) = &mut self.shallow_queue {
+            let loaded = total >= 20 && self.acked_bps >= 0.9 * self.target;
+            if loaded && loss_rate < 0.02 && queue_ms < queue.clean_delay_ms(self.target) {
+                // Don't count a long pause between two reports as time under load.
+                let active = elapsed.min(Duration::from_millis(250));
+                queue.clean = (queue.clean + active).min(SHALLOW_RECOVERY);
+                if queue.clean == SHALLOW_RECOVERY && self.acked_bps > 1.05 * queue.delivered_bps {
+                    self.shallow_queue = None;
+                }
+            } else {
+                queue.clean = Duration::ZERO;
+            }
         }
 
         if loss_rate > 0.10 && !sparse && !self.is_idle() {
@@ -577,7 +631,7 @@ impl ScreenContentEstimator {
                 // The acknowledged rate is the capacity when a deep queue built up or the sender
                 // filled the estimate. A shallow queue drops before the delay grows.
                 let filled = self.sent.bps >= 0.9 * self.target;
-                let base = if (self.queue_ms() > 100.0 || filled)
+                let base = if (queue_ms > SHALLOW_QUEUE_MS || filled)
                     && self.acked_bps > 0.0
                     && self.acked_bps < self.target
                 {
@@ -588,9 +642,13 @@ impl ScreenContentEstimator {
                 self.loss_target = self.clamp(base * factor);
                 self.delay_target = self.delay_target.min(self.loss_target);
                 self.had_overuse = true;
-                if self.queue_ms() < SHALLOW_QUEUE_MS {
+                if queue_ms < SHALLOW_QUEUE_MS {
                     let burst = self.pacing().1.as_bytes_f64();
-                    self.burst_limit = Some((burst / 2.0).max(MIN_BURST_BYTES));
+                    self.shallow_queue = Some(ShallowQueue {
+                        burst_bytes: (burst / 2.0).max(MIN_BURST_BYTES),
+                        delivered_bps: self.acked_bps,
+                        clean: Duration::ZERO,
+                    });
                 }
                 self.rate_state = RateState::Decrease;
                 self.last_decrease = Some(now);
@@ -599,14 +657,14 @@ impl ScreenContentEstimator {
                     target_kbps = (self.loss_target / 1000.0) as u64,
                     acked_kbps = (self.acked_bps / 1000.0) as u64,
                     loss_rate,
-                    queue_ms = self.queue_ms(),
-                    burst_limit = self.burst_limit,
+                    queue_ms,
+                    burst_limit = self.shallow_queue.map(|queue| queue.burst_bytes),
                     "screen content estimate cut for loss"
                 );
             }
         } else if loss_rate < 0.02 {
             self.loss_target = self.max_bps;
-        } else if loss_rate <= 0.08 && self.loss_target < self.max_bps && self.queue_ms() < 85.0 {
+        } else if loss_rate <= 0.08 && self.loss_target < self.max_bps && queue_ms < 85.0 {
             self.loss_target = self.clamp(self.loss_target * 1.35 + 500_000.0);
         }
     }
@@ -1098,8 +1156,8 @@ struct LossWindow {
 }
 
 impl LossWindow {
-    /// Returns the received and lost counts of a completed window.
-    fn add(&mut self, received: u32, lost: u32, now: Instant) -> Option<(u32, u32)> {
+    /// Returns received and lost counts and the duration of a completed window.
+    fn add(&mut self, received: u32, lost: u32, now: Instant) -> Option<(u32, u32, Duration)> {
         let start = *self.start.get_or_insert(now);
         self.received += received;
         self.lost += lost;
@@ -1112,7 +1170,7 @@ impl LossWindow {
         if !complete {
             return None;
         }
-        let counts = (self.received, self.lost);
+        let counts = (self.received, self.lost, elapsed);
         *self = Self {
             start: Some(now),
             received: 0,
@@ -1529,12 +1587,125 @@ mod test {
 
         // A learned burst limit holds after the cut, with the pacing of a cut.
         bwe.rate_state = RateState::Increase;
-        bwe.burst_limit = Some(4000.0);
+        bwe.shallow_queue = Some(ShallowQueue {
+            burst_bytes: 4000.0,
+            delivered_bps: 4e6,
+            clean: Duration::ZERO,
+        });
         assert_eq!(bwe.pacing(), (Bitrate::mbps(5), DataSize::bytes(4000)));
 
         // It leaves at least 5 ms of the pacing rate.
-        bwe.burst_limit = Some(2400.0);
+        bwe.shallow_queue.as_mut().unwrap().burst_bytes = 2400.0;
         assert_eq!(bwe.pacing(), (Bitrate::mbps(5), DataSize::bytes(3125)));
+    }
+
+    #[test]
+    fn a_shallow_loss_cut_keeps_the_pacer_draining() {
+        let mut sim = Sim::new(8.0, 20.0);
+        // 30 missing packets in the second report, which delivers 4 Mbps.
+        for batch in 0..2 {
+            let at = 1000.0 + f64::from(batch) * 50.0;
+            let packets: Vec<_> = (0..50)
+                .map(|i| {
+                    let send = at + f64::from(i);
+                    let arrived = batch == 0 || i % 5 >= 3;
+                    (sim.send(send, 1250), arrived.then_some(send + 5.0))
+                })
+                .collect();
+            sim.feedback(at + 55.0, &packets);
+        }
+        let queue = sim.bwe.shallow_queue.unwrap();
+        assert_eq!(queue.delivered_bps, 4e6);
+        assert_eq!(sim.bwe.pacing().0, Bitrate::kbps(4320));
+
+        // If another cut has lowered the estimate, the old sample must not
+        // overrun the new capacity.
+        sim.bwe.target = 2e6;
+        assert_eq!(sim.bwe.pacing().0, Bitrate::kbps(3500));
+    }
+
+    #[test]
+    fn loss_before_the_first_rate_sample_still_limits_bursts() {
+        let mut sim = Sim::new(4.0, 20.0);
+        let packets: Vec<_> = (0..100)
+            .map(|i| (sim.send(0.0, 1200), (i % 5 != 0).then_some(10.0)))
+            .collect();
+        sim.feedback(20.0, &packets);
+        let queue = sim.bwe.shallow_queue.unwrap();
+        assert_eq!(queue.delivered_bps, 0.0);
+        assert!(sim.bwe.pacing().1.as_bytes_f64() <= queue.burst_bytes);
+        let after_cut = sim.target_mbps();
+        let seq = sim.send(500.0, 1200);
+        sim.feedback(520.0, &[(seq, Some(510.0))]);
+        assert!(sim.target_mbps() >= after_cut);
+    }
+
+    #[test]
+    fn a_burst_on_a_slow_path_can_drain_during_recovery() {
+        let mut sim = Sim::new(1.5, 20.0);
+        sim.bwe.shallow_queue = Some(ShallowQueue {
+            burst_bytes: 6144.0,
+            delivered_bps: 1.5e6,
+            clean: Duration::ZERO,
+        });
+        let mut now_ms = 1000.0;
+        let mut report = |sim: &mut Sim, delay_ms| {
+            let packets: Vec<_> = (0..40)
+                .map(|i| {
+                    let send = now_ms + f64::from(i) * 6.25;
+                    (sim.send(send, 1200), Some(send + delay_ms))
+                })
+                .collect();
+            sim.feedback(now_ms + 300.0, &packets);
+            now_ms += 250.0;
+        };
+        report(&mut sim, 5.0);
+        // 6 KiB at 1.5 Mbps takes 33 ms. The queue is within that burst.
+        report(&mut sim, 30.0);
+        assert_eq!(sim.bwe.shallow_queue.unwrap().clean, ms(250.0));
+        report(&mut sim, 50.0);
+        assert_eq!(sim.bwe.shallow_queue.unwrap().clean, Duration::ZERO);
+    }
+
+    #[test]
+    fn a_shallow_queue_recovers_only_when_more_traffic_gets_through() {
+        let mut sim = Sim::new(4.0, 20.0);
+        sim.bwe.shallow_queue = Some(ShallowQueue {
+            burst_bytes: 4000.0,
+            delivered_bps: 4e6,
+            clean: Duration::ZERO,
+        });
+        let mut now_ms = 1000.0;
+        // Sparse updates on an idle screen cannot establish more capacity.
+        for _ in 0..10 {
+            let seq = sim.send(now_ms, 1200);
+            sim.feedback(now_ms + 10.0, &[(seq, Some(now_ms + 5.0))]);
+            now_ms += 500.0;
+        }
+        let queue = sim.bwe.shallow_queue.unwrap();
+        assert_eq!(queue.growth_limit(), 3.6e6);
+        assert_eq!(sim.bwe.pacing().1, DataSize::bytes(4000));
+
+        // Sending at the previously delivered rate allows a small probe.
+        // It doesn't justify a return to full bursts.
+        for _ in 0..16 {
+            let packets: Vec<_> = (0..100)
+                .map(|i| {
+                    let send = now_ms + f64::from(i) * 2.5;
+                    (sim.send(send, 1250), Some(send + 5.0))
+                })
+                .collect();
+            now_ms += 250.0;
+            sim.feedback(now_ms + 5.0, &packets);
+        }
+        assert!((4.3..=4.4).contains(&sim.target_mbps()));
+        assert!(sim.bwe.shallow_queue.is_some());
+
+        // Traffic on the faster path restores normal growth and pacing.
+        sim.ramp_to_desired(&mut now_ms, 5.0);
+        assert!(sim.bwe.shallow_queue.is_none());
+        assert_eq!(sim.target_mbps(), 20.0);
+        assert_eq!(sim.bwe.pacing().0, Bitrate::mbps(50));
     }
 
     /// Sequence numbers with their arrival, none for a lost packet.
@@ -1628,7 +1799,7 @@ mod test {
             }
         }
         result.second_phase_end_mbps = sim.target_mbps();
-        result.burst_limit = sim.bwe.burst_limit;
+        result.burst_limit = sim.bwe.shallow_queue.map(|queue| queue.burst_bytes);
         result
     }
 
