@@ -81,7 +81,8 @@ enum RateState {
 #[derive(Clone, Copy)]
 struct ShallowQueue {
     burst_bytes: f64,
-    /// Delivery measured at the loss cut, zero if the cut predated the first rate sample.
+    /// Delivery measured at the loss cut while the sender used its estimate, zero when the cut
+    /// gave no sample of the path's capacity.
     delivered_bps: f64,
     clean: Duration,
 }
@@ -653,10 +654,16 @@ impl ScreenContentEstimator {
                     // smoothed rate has a full window of traffic. The short window
                     // can already show how much of that burst got through.
                     let resumed = self.idle_exit.is_some_and(|exit| now - exit < RATE_WINDOW);
+                    // Delivery shows the capacity only while the sender used the estimate. A
+                    // sender below it delivers what the screen needs, which says nothing about
+                    // the path. Such a cut limits bursts and leaves growth to the loss and
+                    // delay targets.
                     let delivered_bps = if resumed {
                         self.acked_bps.max(self.fast_acked_bps)
-                    } else {
+                    } else if filled {
                         self.acked_bps
+                    } else {
+                        0.0
                     };
                     self.shallow_queue = Some(ShallowQueue {
                         burst_bytes: (burst / 2.0).max(MIN_BURST_BYTES),
@@ -669,10 +676,14 @@ impl ScreenContentEstimator {
                 self.last_loss_decrease = Some(now);
                 debug!(
                     target_kbps = (self.loss_target / 1000.0) as u64,
+                    sent_kbps = (self.sent.bps / 1000.0) as u64,
                     acked_kbps = (self.acked_bps / 1000.0) as u64,
                     loss_rate,
                     queue_ms,
                     burst_limit = self.shallow_queue.map(|queue| queue.burst_bytes),
+                    delivered_kbps = self
+                        .shallow_queue
+                        .map(|queue| (queue.delivered_bps / 1000.0) as u64),
                     "screen content estimate cut for loss"
                 );
             }
@@ -1726,6 +1737,43 @@ mod test {
         sim.bwe.sent.bps = 5e6;
         sim.bwe.update_loss_target(97, 3, sim.at(300.0));
         assert_eq!(sim.bwe.shallow_queue.unwrap().clean, Duration::ZERO);
+    }
+
+    #[test]
+    fn loss_while_the_sender_stays_below_the_estimate_keeps_the_estimate() {
+        let mut sim = Sim::new(20.0, 50.0);
+        let mut now_ms = 0.0;
+        // A screen that sends 2 Mbps, a tenth of the estimate, over a fast path.
+        let mut report = |sim: &mut Sim, lost_every: Option<u32>| {
+            let packets: Vec<_> = (0..50)
+                .map(|i| {
+                    let send = now_ms + f64::from(i) * 5.0;
+                    let arrived = lost_every.is_none_or(|every| i % every != 0);
+                    (sim.send(send, 1250), arrived.then_some(send + 3.0))
+                })
+                .collect();
+            now_ms += 250.0;
+            sim.feedback(now_ms + 5.0, &packets);
+        };
+        for _ in 0..8 {
+            report(&mut sim, None);
+        }
+        let before_loss = sim.target_mbps();
+
+        // A quarter of a report lost without a queue, as on a radio link.
+        report(&mut sim, Some(4));
+        let queue = sim.bwe.shallow_queue.unwrap();
+        assert_eq!(queue.delivered_bps, 0.0);
+        // The cut follows the loss rate from the estimate, not from the 2 Mbps the screen sent.
+        assert!(sim.target_mbps() >= 0.85 * before_loss);
+
+        // Clean feedback from the same small screen keeps the burst limit and leaves the
+        // estimate where the cut put it.
+        for _ in 0..10 {
+            report(&mut sim, None);
+        }
+        assert!(sim.bwe.shallow_queue.is_some());
+        assert!(sim.target_mbps() >= 0.85 * before_loss);
     }
 
     #[test]
