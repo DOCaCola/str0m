@@ -59,6 +59,11 @@ const ROUTE_CHANGE_HOLD: Duration = Duration::from_millis(600);
 
 const ROUND_TRIP_WINDOW: Duration = Duration::from_secs(5);
 
+/// A loss cut below this queue delay shows a bottleneck queue too short for the pacer's bursts.
+const SHALLOW_QUEUE_MS: f64 = 100.0;
+/// The smallest burst limit such loss cuts leave, two full packets.
+const MIN_BURST_BYTES: f64 = 2400.0;
+
 /// Estimator state that decides how the delay target moves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RateState {
@@ -93,6 +98,10 @@ pub(crate) struct ScreenContentEstimator {
     rate_state: RateState,
     /// Set by a cut and cleared after a calm period. It slows growth and tightens its cap.
     had_overuse: bool,
+    /// Set by a loss cut that came without a deep queue, and halved by each further one. Such a
+    /// bottleneck drops the end of a burst, so bursts stay below the limit and pacing stays
+    /// close to the estimate for good.
+    burst_limit: Option<f64>,
     was_idle: bool,
     idle_exit: Option<Instant>,
     /// Growth may double per second until then, after true idle on a clean path.
@@ -131,6 +140,7 @@ impl ScreenContentEstimator {
             round_trip: None,
             rate_state: RateState::Increase,
             had_overuse: false,
+            burst_limit: None,
             was_idle: false,
             idle_exit: None,
             fast_ramp_until: None,
@@ -158,10 +168,13 @@ impl ScreenContentEstimator {
     ///
     /// Pacing runs well above the estimate on a clean path, so a scene change leaves the pacer
     /// within a few milliseconds, and closer to it after and during a cut. Bursts stay small on
-    /// long paths, where a burst sits in a shallow router queue for the whole round trip.
+    /// long paths, where a burst sits in a shallow router queue for the whole round trip. A path
+    /// whose queue overflowed before it delayed packets much keeps the pacing of a cut, with
+    /// bursts below the learned limit.
     pub fn pacing(&self) -> (Bitrate, DataSize) {
         let target = self.target;
-        let (factor, floor) = if self.is_overusing() {
+        let close_pacing = self.is_overusing() || self.burst_limit.is_some();
+        let (factor, floor) = if close_pacing {
             (1.25, 1_000_000.0)
         } else if self.had_overuse {
             (1.75, 1_500_000.0)
@@ -175,7 +188,7 @@ impl ScreenContentEstimator {
             .as_ref()
             .is_some_and(|round_trip| round_trip.latest_ms >= 15.0);
 
-        let burst = if self.is_overusing() {
+        let burst = if close_pacing {
             let floor = (target / 8.0 * 0.060).clamp(8192.0, 24_576.0);
             (bytes_per_second * 0.015).max(floor)
         } else {
@@ -191,6 +204,12 @@ impl ScreenContentEstimator {
                 burst
             }
         };
+        // A burst below 5 ms of the pacing rate would leave the pacer short of its rate whenever
+        // its timer wakes late.
+        let limit = self
+            .burst_limit
+            .map_or(f64::MAX, |limit| limit.max(bytes_per_second * 0.005));
+        let burst = burst.min(limit);
         (rate.into(), DataSize::bytes(burst as i64))
     }
 
@@ -243,6 +262,7 @@ impl ScreenContentEstimator {
         let mut acked_bytes = 0;
         let mut received = 0;
         let mut lost = 0;
+        let mut late = 0;
         let mut newest_one_way_delay = None;
         let mut newest_acked_send: Option<Instant> = None;
         let previous_highest = self.highest_reported;
@@ -259,6 +279,9 @@ impl ScreenContentEstimator {
             let send = record.local_send_time();
             acked_bytes += record.size() as u64;
             received += 1;
+            if previous_highest.is_some_and(|highest| seq <= highest) {
+                late += 1;
+            }
             newest_one_way_delay = Some(signed_ms(arrival, send));
             newest_acked_send = newest_acked_send.max(Some(send));
             if let Some((group_arrival, delay_delta_ms)) = self.groups.add(send, arrival) {
@@ -285,6 +308,9 @@ impl ScreenContentEstimator {
             }
         }
 
+        if lost > 0 || late > 0 {
+            trace!(received, lost, late, "screen content feedback with missing packets");
+        }
         self.update_delay_target(now);
         self.update_loss_target(received, lost, now);
         self.update_target(now);
@@ -548,7 +574,10 @@ impl ScreenContentEstimator {
                 .is_none_or(|last| now - last >= Duration::from_millis(350));
             if loss_cut_spaced && since_decrease >= Duration::from_millis(250) {
                 let factor = (1.0 - 0.5 * loss_rate).max(0.72);
-                let base = if self.queue_ms() > 100.0
+                // The acknowledged rate is the capacity when a deep queue built up or the sender
+                // filled the estimate. A shallow queue drops before the delay grows.
+                let filled = self.sent.bps >= 0.9 * self.target;
+                let base = if (self.queue_ms() > 100.0 || filled)
                     && self.acked_bps > 0.0
                     && self.acked_bps < self.target
                 {
@@ -559,6 +588,10 @@ impl ScreenContentEstimator {
                 self.loss_target = self.clamp(base * factor);
                 self.delay_target = self.delay_target.min(self.loss_target);
                 self.had_overuse = true;
+                if self.queue_ms() < SHALLOW_QUEUE_MS {
+                    let burst = self.pacing().1.as_bytes_f64();
+                    self.burst_limit = Some((burst / 2.0).max(MIN_BURST_BYTES));
+                }
                 self.rate_state = RateState::Decrease;
                 self.last_decrease = Some(now);
                 self.last_loss_decrease = Some(now);
@@ -566,6 +599,8 @@ impl ScreenContentEstimator {
                     target_kbps = (self.loss_target / 1000.0) as u64,
                     acked_kbps = (self.acked_bps / 1000.0) as u64,
                     loss_rate,
+                    queue_ms = self.queue_ms(),
+                    burst_limit = self.burst_limit,
                     "screen content estimate cut for loss"
                 );
             }
@@ -1491,6 +1526,15 @@ mod test {
         // During a cut, 1.25 times the estimate and bursts of 60 ms of it, at most 24 KiB.
         bwe.rate_state = RateState::Decrease;
         assert_eq!(bwe.pacing(), (Bitrate::mbps(5), DataSize::bytes(24_576)));
+
+        // A learned burst limit holds after the cut, with the pacing of a cut.
+        bwe.rate_state = RateState::Increase;
+        bwe.burst_limit = Some(4000.0);
+        assert_eq!(bwe.pacing(), (Bitrate::mbps(5), DataSize::bytes(4000)));
+
+        // It leaves at least 5 ms of the pacing rate.
+        bwe.burst_limit = Some(2400.0);
+        assert_eq!(bwe.pacing(), (Bitrate::mbps(5), DataSize::bytes(3125)));
     }
 
     /// Sequence numbers with their arrival, none for a lost packet.
@@ -1500,6 +1544,7 @@ mod test {
         first_phase_end_mbps: f64,
         second_phase_end_mbps: f64,
         second_phase_lost: u32,
+        burst_limit: Option<f64>,
     }
 
     /// Video at 60 frames per second through a queue of `capacity_mbps` that drops packets
@@ -1529,6 +1574,7 @@ mod test {
             first_phase_end_mbps: 0.0,
             second_phase_end_mbps: 0.0,
             second_phase_lost: 0,
+            burst_limit: None,
         };
 
         for frame in 0..frames {
@@ -1582,7 +1628,24 @@ mod test {
             }
         }
         result.second_phase_end_mbps = sim.target_mbps();
+        result.burst_limit = sim.bwe.burst_limit;
         result
+    }
+
+    #[test]
+    fn a_shallow_queue_limits_bursts_and_the_estimate() {
+        // 10 ms round trip, 8 Mbps with 16 ms of buffer, and video that fills any estimate.
+        let result = run_link(10.0, 8.0, 16.0, 50.0, [(5.0, 50.0), (10.0, 50.0)]);
+        assert!(
+            result.second_phase_end_mbps <= 9.0,
+            "{}",
+            result.second_phase_end_mbps
+        );
+        assert!(result.burst_limit.is_some());
+
+        // A deep buffer of 300 ms leaves the bursts alone.
+        let result = run_link(10.0, 8.0, 300.0, 50.0, [(5.0, 50.0), (10.0, 50.0)]);
+        assert_eq!(result.burst_limit, None);
     }
 
     #[test]
