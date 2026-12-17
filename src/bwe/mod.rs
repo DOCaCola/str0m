@@ -147,7 +147,8 @@ struct SendSideBandwidthEstimator {
     started_at: Option<Instant>,
     alr_detector: AlrDetector,
     link_capacity_estimator: LinkCapacityEstimator,
-    last_updated_estimate: Option<Bitrate>,
+    // The estimate and limiting cause last handed to probe control and the ALR detector.
+    last_propagated: Option<(Bitrate, BandwidthLimitedCause)>,
 }
 
 #[derive(Default)]
@@ -238,7 +239,7 @@ impl SendSideBandwidthEstimator {
             started_at: None,
             alr_detector,
             link_capacity_estimator: LinkCapacityEstimator::new(),
-            last_updated_estimate: None,
+            last_propagated: None,
         }
     }
 
@@ -418,22 +419,20 @@ impl SendSideBandwidthEstimator {
     }
 
     fn propagate_estimate(&mut self) {
-        // Do we have a value?
         let Some(estimate) = self.last_estimate() else {
             return;
         };
-        // Did it change?
-        if self.last_updated_estimate == Some(estimate) {
+        let cause = self.bandwidth_limited_cause();
+        // Probe control gates probing on the cause, so a cause change must reach it
+        // even when the estimate itself stays the same.
+        if self.last_propagated == Some((estimate, cause)) {
             return;
         }
-
-        let cause = self.bandwidth_limited_cause();
 
         self.probe_control.set_estimated_bitrate(estimate, cause);
         self.alr_detector.set_estimated_bitrate(estimate);
 
-        // Don't update until this changes.
-        self.last_updated_estimate = Some(estimate);
+        self.last_propagated = Some((estimate, cause));
     }
 
     fn bandwidth_limited_cause(&self) -> BandwidthLimitedCause {
@@ -688,6 +687,66 @@ mod test {
                     .is_none()
             );
         }
+    }
+
+    #[test]
+    fn probing_resumes_when_overuse_clears_at_an_unchanged_estimate() {
+        let start = Instant::now();
+        let desired = Bitrate::mbps(10);
+        let packet_size = DataSize::bytes(1000);
+        let mut bwe = SendSideBandwidthEstimator::new(Bitrate::mbps(2));
+        let mut next_id = 0u64;
+        let mut pending = vec![];
+        let mut probes = vec![];
+
+        // 2 Mbps with a one-way delay that grows by 1 ms per packet, then a static
+        // screen at 80 kbps while the queue drains. Underuse holds the estimate while
+        // the acknowledged rate decays, and the capped increase keeps holding it.
+        let mut delay = Duration::from_millis(20);
+        let mut sent_at = start;
+        while sent_at < start + Duration::from_secs(14) {
+            let overusing = sent_at < start + Duration::from_secs(3);
+            if overusing {
+                delay += Duration::from_millis(1);
+            } else {
+                delay = delay
+                    .saturating_sub(Duration::from_millis(100))
+                    .max(Duration::from_millis(20));
+            }
+            bwe.on_media_sent(packet_size, sent_at);
+            pending.push(TwccSendRecord::test_new(
+                TwccPacketId::new(next_id),
+                sent_at,
+                packet_size.as_bytes_usize(),
+                sent_at + delay + Duration::from_millis(20),
+                Some(sent_at + delay),
+            ));
+            next_id += 1;
+
+            sent_at += if overusing {
+                Duration::from_millis(4)
+            } else {
+                Duration::from_millis(100)
+            };
+            let feedback_at = sent_at;
+            let (arrived, waiting): (Vec<_>, Vec<_>) = pending
+                .into_iter()
+                .partition(|record| record.local_recv_time() <= Some(feedback_at));
+            pending = waiting;
+            bwe.update(arrived.iter(), feedback_at);
+            probes.extend(bwe.handle_timeout(desired, true, feedback_at));
+            if feedback_at == start + Duration::from_secs(3) {
+                assert!(bwe.delay_controller.is_overusing());
+            }
+        }
+
+        assert!(!bwe.delay_controller.is_overusing());
+        assert!(
+            probes
+                .iter()
+                .any(|probe| probe.is_alr_probe() && probe.target_bitrate() > Bitrate::mbps(2)),
+            "ALR probing must resume once overuse clears"
+        );
     }
 
     #[test]
