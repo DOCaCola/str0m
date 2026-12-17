@@ -1718,6 +1718,9 @@ impl Rtc {
                         source,
                         destination,
                     });
+                    if let Some(rtt) = self.ice.nominated_pair_rtt() {
+                        self.session.on_ice_round_trip(rtt, self.last_now);
+                    }
                 }
             }
         }

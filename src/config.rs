@@ -47,6 +47,7 @@ pub struct RtcConfig {
     pub(crate) intervals: RtcpReportIntervals,
     pub(crate) bwe_config: Option<BweConfig>,
     pub(crate) bwe_smoothing: bool,
+    pub(crate) bwe_screen_content: bool,
     pub(crate) reordering_size_audio: usize,
     pub(crate) reordering_size_video: usize,
     pub(crate) reordering_timeout_audio: Option<Duration>,
@@ -581,6 +582,36 @@ impl RtcConfig {
         self.bwe_smoothing
     }
 
+    /// Sets whether the bandwidth estimate is tuned for screen content.
+    ///
+    /// A shared screen alternates between still periods that send little and bursts of motion
+    /// that need the whole link. The default estimator follows the acknowledged rate and loses
+    /// its estimate during the still periods. The screen content estimator keeps the estimate
+    /// over idle periods, ignores delay noise while the sender is nearly idle, and grows without
+    /// probing up to a multiple of the acknowledged rate. It never exceeds the desired bitrate
+    /// and never falls below 300 kbps. It uses receiver reports and ICE for the round trip, so
+    /// sending media with RTCP gives it a round trip.
+    ///
+    /// Only applies when BWE is enabled with [`Self::enable_bwe()`]. Defaults to false.
+    pub fn set_bwe_screen_content(mut self, enabled: bool) -> Self {
+        self.bwe_screen_content = enabled;
+        self
+    }
+
+    /// Returns the setting of [`Self::set_bwe_screen_content()`].
+    ///
+    /// ```
+    /// # use str0m::Rtc;
+    /// let config = Rtc::builder();
+    ///
+    /// // Defaults to false.
+    /// assert!(!config.bwe_screen_content());
+    /// assert!(config.set_bwe_screen_content(true).bwe_screen_content());
+    /// ```
+    pub fn bwe_screen_content(&self) -> bool {
+        self.bwe_screen_content
+    }
+
     /// Sets the number of packets held back for reordering audio packets.
     ///
     /// Str0m tries to deliver the frames in order. This number determines how many
@@ -990,6 +1021,7 @@ impl Default for RtcConfig {
             },
             bwe_config: None,
             bwe_smoothing: true,
+            bwe_screen_content: false,
             reordering_size_audio: 15,
             reordering_size_video: 30,
             reordering_timeout_audio: Some(Duration::from_secs(1)),

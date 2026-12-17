@@ -12,7 +12,7 @@ use str0m::format::Codec;
 use str0m::media::MediaKind;
 use str0m::media::Pt;
 use str0m::rtp::{RtpWrite, Ssrc};
-use str0m::{Event, Rtc, RtcError};
+use str0m::{Event, Rtc, RtcConfig, RtcError};
 use tracing::info;
 
 #[path = "../common.rs"]
@@ -21,10 +21,29 @@ pub use test_common::*;
 
 /// Helper to create two connected peers with BWE enabled on the sender.
 pub fn connect_with_bwe(initial_bitrate: Bitrate, desired_bitrate: Bitrate) -> (TestRtc, TestRtc) {
+    connect_with_bwe_config(Rtc::builder(), initial_bitrate, desired_bitrate)
+}
+
+/// Like [`connect_with_bwe`] with the estimator tuned for screen content.
+pub fn connect_with_screen_content_bwe(
+    initial_bitrate: Bitrate,
+    desired_bitrate: Bitrate,
+) -> (TestRtc, TestRtc) {
+    let config = Rtc::builder()
+        .set_bwe_screen_content(true)
+        .set_bwe_smoothing(false);
+    connect_with_bwe_config(config, initial_bitrate, desired_bitrate)
+}
+
+fn connect_with_bwe_config(
+    sender: RtcConfig,
+    initial_bitrate: Bitrate,
+    desired_bitrate: Bitrate,
+) -> (TestRtc, TestRtc) {
     let start = Instant::now();
 
     // Only sender (L) needs BWE enabled
-    let rtc1 = Rtc::builder()
+    let rtc1 = sender
         .set_rtp_mode(true)
         .enable_bwe(Some(initial_bitrate))
         .build(start);
