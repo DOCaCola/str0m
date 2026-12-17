@@ -425,6 +425,16 @@ impl ScreenContentEstimator {
         self.delay_target = self.clamp(candidate);
         self.last_decrease = Some(now);
         self.last_rate_update = Some(now);
+        debug!(
+            target_kbps = (self.delay_target / 1000.0) as u64,
+            sent_kbps = (sent / 1000.0) as u64,
+            acked_kbps = (acked / 1000.0) as u64,
+            queue_ms,
+            loss_rate = self.loss_rate,
+            app_limited,
+            rate_gap,
+            "screen content estimate cut for delay"
+        );
     }
 
     fn grow(&mut self, now: Instant, dt: f64, wan: f64) {
@@ -552,6 +562,12 @@ impl ScreenContentEstimator {
                 self.rate_state = RateState::Decrease;
                 self.last_decrease = Some(now);
                 self.last_loss_decrease = Some(now);
+                debug!(
+                    target_kbps = (self.loss_target / 1000.0) as u64,
+                    acked_kbps = (self.acked_bps / 1000.0) as u64,
+                    loss_rate,
+                    "screen content estimate cut for loss"
+                );
             }
         } else if loss_rate < 0.02 {
             self.loss_target = self.max_bps;
