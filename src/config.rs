@@ -595,9 +595,10 @@ impl RtcConfig {
     ///
     /// It also sets the pacing: 2.5 times the estimate on a clean path, 1.75 times after a cut
     /// and 1.25 times during one, with bursts limited to 12 KiB from a 15 ms round trip. A loss
-    /// cut with less than 100 ms of queue delay shows a short bottleneck queue. From then on it
-    /// paces at 1.25 times the estimate, and each such cut halves the burst, down to two packets
-    /// or 5 ms of the pacing rate, whichever is larger.
+    /// cut below 100 ms of queue delay limits the burst and holds the estimate near the delivered
+    /// rate. The pacer keeps draining queued frames while low-loss feedback under load gradually
+    /// raises the limit. After two seconds of clean traffic, normal pacing resumes if delivery
+    /// exceeds the rate measured at the cut by more than five percent.
     ///
     /// Only applies when BWE is enabled with [`Self::enable_bwe()`]. Defaults to false.
     pub fn set_bwe_screen_content(mut self, enabled: bool) -> Self {
