@@ -28,6 +28,11 @@ impl Pacer for NullPacer {
     fn set_padding_rate(&mut self, _padding_bitrate: Bitrate) {
         // We don't care
     }
+
+    fn set_max_burst(&mut self, _max_burst: DataSize) {
+        // We don't care
+    }
+
     fn poll_timeout(&self) -> (Option<Instant>, Reason) {
         // Only a poll that sent nothing needs a fresh snapshot: other queued packets go
         // out on the next poll. New media requests a timeout, and receiving a NACK

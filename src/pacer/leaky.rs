@@ -18,7 +18,7 @@ const PADDING_BURST_INTERVAL: Duration = Duration::from_millis(5);
 const PACING: Duration = Duration::from_millis(40);
 /// Max size of a burst of paced media packets, to not risk overfilling socket buffers at
 /// high bitrates. Same as libwebrtc's `PacingController::kMaxBurstSize`.
-const MAX_BURST_SIZE: DataSize = DataSize::bytes(63_000);
+const DEFAULT_MAX_BURST_SIZE: DataSize = DataSize::bytes(63_000);
 
 /// A leaky bucket pacer that can overshoot the target bitrate when required.
 pub struct LeakyBucketPacer {
@@ -28,6 +28,8 @@ pub struct LeakyBucketPacer {
     adjusted_bitrate: Bitrate,
     /// The bitrate at which to send padding packets when the pacing rate isn't being achieved.
     padding_bitrate: Bitrate,
+    /// The most media sent at once before waiting for the pacing rate.
+    max_burst: DataSize,
     /// The last time we refreshed media debt and potentially adjusted the bitrate.
     last_handle_time: Option<Instant>,
     /// The last time we indicated that a packet should be sent.
@@ -63,6 +65,10 @@ impl Pacer for LeakyBucketPacer {
         self.padding_bitrate = padding_bitrate;
 
         // bitrate will be updated on next handle_timeout().
+    }
+
+    fn set_max_burst(&mut self, max_burst: DataSize) {
+        self.max_burst = max_burst;
     }
 
     fn poll_timeout(&self) -> (Option<Instant>, Reason) {
@@ -171,6 +177,7 @@ impl LeakyBucketPacer {
             pacing_bitrate: initial_pacing_bitrate,
             adjusted_bitrate: Bitrate::ZERO,
             padding_bitrate: Bitrate::ZERO,
+            max_burst: DEFAULT_MAX_BURST_SIZE,
             last_handle_time: None,
             last_emitted: None,
             next_poll_time: None,
@@ -293,9 +300,9 @@ impl LeakyBucketPacer {
                 } else {
                     // Normal pacing: use relative offset based on debt
                     let drain_debt_time = self.media_debt / self.adjusted_bitrate;
-                    // Limit the burst to MAX_BURST_SIZE so high bitrates don't overfill socket
-                    // buffers. Below ~12.6 Mbps this is PACING.
-                    let burst_interval = PACING.min(MAX_BURST_SIZE / self.adjusted_bitrate);
+                    // Limit the burst so high bitrates don't overfill socket buffers. With the
+                    // default limit, this is PACING below ~12.6 Mbps.
+                    let burst_interval = PACING.min(self.max_burst / self.adjusted_bitrate);
                     let next_send_offset = if drain_debt_time >= burst_interval {
                         // If we have incurred too much debt, wait for it to clear before sending.
                         // again.
@@ -956,16 +963,16 @@ mod test {
 
     #[test]
     fn test_max_burst_size_at_high_bitrate() {
-        // At 50 Mbps a full PACING interval is 250 kB, which is well above MAX_BURST_SIZE.
+        // At 50 Mbps a full PACING interval is 250 kB, which is well above DEFAULT_MAX_BURST_SIZE.
         let (burst, next_poll) = measure_burst(Bitrate::mbps(50), 1200, 500);
 
         assert!(
-            burst <= MAX_BURST_SIZE + DataSize::bytes(1200),
-            "Burst of {burst} should not exceed MAX_BURST_SIZE by more than one packet"
+            burst <= DEFAULT_MAX_BURST_SIZE + DataSize::bytes(1200),
+            "Burst of {burst} should not exceed DEFAULT_MAX_BURST_SIZE by more than one packet"
         );
         assert!(
-            burst > MAX_BURST_SIZE,
-            "Burst of {burst} should fill up to MAX_BURST_SIZE"
+            burst > DEFAULT_MAX_BURST_SIZE,
+            "Burst of {burst} should fill up to DEFAULT_MAX_BURST_SIZE"
         );
         // 63 kB at 50 Mbps drains in ~10 ms.
         assert!(
@@ -976,12 +983,12 @@ mod test {
         // When packet sizes divide the limit exactly, stop at the limit rather than
         // sending another packet.
         let (burst, _) = measure_burst(Bitrate::mbps(50), 1000, 500);
-        assert_eq!(burst, MAX_BURST_SIZE);
+        assert_eq!(burst, DEFAULT_MAX_BURST_SIZE);
     }
 
     #[test]
     fn test_burst_size_unchanged_at_low_bitrate() {
-        // At 10 Mbps a PACING interval is 50 kB, below MAX_BURST_SIZE, so PACING still governs
+        // At 10 Mbps a PACING interval is 50 kB, below DEFAULT_MAX_BURST_SIZE, so PACING still governs
         // the burst: debt may grow to 50 kB, then the pacer waits.
         let (burst, next_poll) = measure_burst(Bitrate::mbps(10), 1000, 500);
         assert_eq!(burst, DataSize::bytes(50_000));

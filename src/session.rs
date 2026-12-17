@@ -1508,6 +1508,7 @@ impl Session {
         };
         let is_overuse = bwe.is_overusing();
         let minimum = bwe.minimum_bitrate();
+        let estimator_pacing = bwe.pacing();
 
         let has_active_media = self.has_active_outgoing_media();
 
@@ -1517,7 +1518,14 @@ impl Session {
                 .calculate(has_active_media, current_estimate, is_overuse, minimum);
 
         self.pacer.set_padding_rate(result.padding_rate);
-        self.pacer.set_pacing_rate(result.pacing_rate);
+        match estimator_pacing {
+            Some((pacing_rate, max_burst)) => {
+                self.pacer
+                    .set_pacing_rate(pacing_rate.max(result.padding_rate));
+                self.pacer.set_max_burst(max_burst);
+            }
+            None => self.pacer.set_pacing_rate(result.pacing_rate),
+        }
     }
 
     fn has_active_outgoing_media(&self) -> bool {

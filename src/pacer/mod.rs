@@ -70,6 +70,13 @@ impl Pacer for PacerImpl {
         }
     }
 
+    fn set_max_burst(&mut self, max_burst: DataSize) {
+        match self {
+            PacerImpl::Null(v) => v.set_max_burst(max_burst),
+            PacerImpl::LeakyBucket(v) => v.set_max_burst(max_burst),
+        }
+    }
+
     fn poll_timeout(&self) -> (Option<Instant>, Reason) {
         match self {
             PacerImpl::Null(v) => v.poll_timeout(),
@@ -114,6 +121,9 @@ pub trait Pacer {
 
     /// Set the padding bitrate to send when there's no media to send
     fn set_padding_rate(&mut self, padding_bitrate: Bitrate);
+
+    /// Set the most media the pacer sends at once before it waits for the pacing rate.
+    fn set_max_burst(&mut self, max_burst: DataSize);
 
     /// Poll for a timeout.
     fn poll_timeout(&self) -> (Option<Instant>, Reason);

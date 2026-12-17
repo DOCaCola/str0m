@@ -21,7 +21,7 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use crate::rtp_::{Bitrate, TwccSendRecord, TwccSeq};
+use crate::rtp_::{Bitrate, DataSize, TwccSendRecord, TwccSeq};
 
 /// Lowest estimate in bits per second.
 const MIN_BPS: f64 = 300_000.0;
@@ -152,6 +152,46 @@ impl ScreenContentEstimator {
     /// Whether the latest delay or loss signal cut the estimate and growth has not resumed.
     pub fn is_overusing(&self) -> bool {
         self.rate_state == RateState::Decrease
+    }
+
+    /// The pacing rate and the largest burst for the current state.
+    ///
+    /// Pacing runs well above the estimate on a clean path, so a scene change leaves the pacer
+    /// within a few milliseconds, and closer to it after and during a cut. Bursts stay small on
+    /// long paths, where a burst sits in a shallow router queue for the whole round trip.
+    pub fn pacing(&self) -> (Bitrate, DataSize) {
+        let target = self.target;
+        let (factor, floor) = if self.is_overusing() {
+            (1.25, 1_000_000.0)
+        } else if self.had_overuse {
+            (1.75, 1_500_000.0)
+        } else {
+            (2.5, 2_500_000.0)
+        };
+        let rate = (target * factor).max(floor);
+        let bytes_per_second = rate / 8.0;
+        let long_path = self
+            .round_trip
+            .as_ref()
+            .is_some_and(|round_trip| round_trip.latest_ms >= 15.0);
+
+        let burst = if self.is_overusing() {
+            let floor = (target / 8.0 * 0.060).clamp(8192.0, 24_576.0);
+            (bytes_per_second * 0.015).max(floor)
+        } else {
+            let floor = match (self.had_overuse, long_path) {
+                (false, false) => 262_144.0,
+                (false, true) => 8192.0,
+                (true, _) => (target / 8.0 * 0.060).clamp(12_288.0, 65_536.0),
+            };
+            let burst = (bytes_per_second * 0.040).max(floor);
+            if long_path {
+                burst.min(12_288.0)
+            } else {
+                burst
+            }
+        };
+        (rate.into(), DataSize::bytes(burst as i64))
     }
 
     /// The desired bitrate is the highest estimate.
@@ -960,6 +1000,7 @@ impl QueueDelay {
 /// The minimum round trip of the current and the previous 5 s window. A window that ends after
 /// 10 s without samples drops the older minimum, so a path change shows within one window.
 struct RoundTrip {
+    latest_ms: f64,
     window_min_ms: f64,
     previous_window_min_ms: f64,
     window_start: Instant,
@@ -968,6 +1009,7 @@ struct RoundTrip {
 impl RoundTrip {
     fn new(rtt_ms: f64, now: Instant) -> Self {
         Self {
+            latest_ms: rtt_ms,
             window_min_ms: rtt_ms,
             previous_window_min_ms: rtt_ms,
             window_start: now,
@@ -975,6 +1017,7 @@ impl RoundTrip {
     }
 
     fn update(&mut self, rtt_ms: f64, now: Instant) {
+        self.latest_ms = rtt_ms;
         let elapsed = now.saturating_duration_since(self.window_start);
         if elapsed >= ROUND_TRIP_WINDOW {
             self.previous_window_min_ms = if elapsed >= 2 * ROUND_TRIP_WINDOW {
@@ -1413,6 +1456,25 @@ mod test {
         let round_trip = sim.bwe.round_trip.as_ref().unwrap();
         assert!(round_trip.minimum_ms() >= 100.0);
         assert!(sim.target_mbps() <= 24.0);
+    }
+
+    #[test]
+    fn pacing_follows_the_estimator_state() {
+        let mut bwe = ScreenContentEstimator::new(Bitrate::mbps(4), Bitrate::mbps(50));
+        // 2.5 times the estimate, with LAN bursts of up to 256 KiB.
+        assert_eq!(bwe.pacing(), (Bitrate::mbps(10), DataSize::bytes(262_144)));
+
+        // From a 15 ms round trip, bursts stay at 12 KiB.
+        bwe.on_round_trip(ms(20.0), Instant::now());
+        assert_eq!(bwe.pacing(), (Bitrate::mbps(10), DataSize::bytes(12_288)));
+
+        // After a cut, 1.75 times the estimate.
+        bwe.had_overuse = true;
+        assert_eq!(bwe.pacing(), (Bitrate::mbps(7), DataSize::bytes(12_288)));
+
+        // During a cut, 1.25 times the estimate and bursts of 60 ms of it, at most 24 KiB.
+        bwe.rate_state = RateState::Decrease;
+        assert_eq!(bwe.pacing(), (Bitrate::mbps(5), DataSize::bytes(24_576)));
     }
 
     /// Sequence numbers with their arrival, none for a lost packet.

@@ -183,6 +183,14 @@ impl Bwe {
         }
     }
 
+    /// The pacing rate and the largest burst, when the estimator decides them.
+    pub fn pacing(&self) -> Option<(Bitrate, DataSize)> {
+        match &self.estimator {
+            Estimator::Googcc(_) => None,
+            Estimator::ScreenContent(bwe) => Some(bwe.pacing()),
+        }
+    }
+
     pub fn set_bitrate(&mut self, minimum: Bitrate, desired: Bitrate) {
         self.minimum_bitrate = minimum.min(desired);
         self.desired_bitrate = desired;

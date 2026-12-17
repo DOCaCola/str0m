@@ -592,6 +592,9 @@ impl RtcConfig {
     /// and never falls below 300 kbps. It uses receiver reports and ICE for the round trip, so
     /// sending media with RTCP gives it a round trip.
     ///
+    /// It also sets the pacing: 2.5 times the estimate on a clean path, 1.75 times after a cut
+    /// and 1.25 times during one, with bursts limited to 12 KiB from a 15 ms round trip.
+    ///
     /// Only applies when BWE is enabled with [`Self::enable_bwe()`]. Defaults to false.
     pub fn set_bwe_screen_content(mut self, enabled: bool) -> Self {
         self.bwe_screen_content = enabled;
