@@ -40,7 +40,8 @@ use crate::rtp_::{SrtpContext, Ssrc};
 use crate::rtp_::{TwccRecvRegister, TwccSendRegister};
 use crate::stats::StatsSnapshot;
 use crate::streams::{RtpPacket, StreamTimeoutConfig, Streams};
-use crate::util::{Soonest, SystemTimeExt, already_happened, not_happening};
+use crate::util::{InstantExt, Soonest, SystemTimeExt};
+use crate::util::{already_happened, calculate_rtt, not_happening};
 use crate::{Reason, net};
 use crate::{RtcConfig, RtcError};
 
@@ -182,10 +183,14 @@ impl Session {
         while *id > MAX_ID {
             id = (*id >> 1).into();
         }
-        let (pacer, bwe) = if let Some(config) = &config.bwe_config {
-            let rate = config.initial_bitrate;
+        let (pacer, bwe) = if let Some(bwe_config) = &config.bwe_config {
+            let rate = bwe_config.initial_bitrate;
             let pacer = PacerImpl::leaky_bucket(rate * 2.0);
-            let bwe = Bwe::new(rate);
+            let bwe = if config.bwe_screen_content {
+                Bwe::new_screen_content(rate)
+            } else {
+                Bwe::new(rate)
+            };
             (pacer, Some(bwe))
         } else {
             (PacerImpl::null(), None)
@@ -1006,6 +1011,15 @@ impl Session {
                 continue;
             }
 
+            if let (RtcpFb::ReceptionReport(report), Some(bwe)) = (&fb, &mut self.bwe) {
+                let ntp_time = now.to_ntp_duration();
+                if let Some(rtt) =
+                    calculate_rtt(ntp_time, report.last_sr_delay, report.last_sr_time)
+                {
+                    bwe.on_round_trip(rtt, now);
+                }
+            }
+
             if fb.is_for_rx() {
                 let Some(stream) = self.streams.stream_rx(&fb.ssrc()) else {
                     continue;
@@ -1326,7 +1340,7 @@ impl Session {
         // Update BWE subsystem
         if let Some(bwe) = self.bwe.as_mut() {
             if twcc_enabled {
-                bwe.on_twcc_packet_sent(now);
+                bwe.on_twcc_packet_sent(payload_size, now);
             }
             bwe.on_media_sent(payload_size.into(), is_padding, now);
         }
@@ -1444,6 +1458,13 @@ impl Session {
         snapshot.ingress_loss_fraction = self.twcc_rx_register.loss();
     }
 
+    /// A round trip on the nominated ICE pair.
+    pub fn on_ice_round_trip(&mut self, rtt: Duration, now: Instant) {
+        if let Some(bwe) = self.bwe.as_mut() {
+            bwe.on_round_trip(rtt, now);
+        }
+    }
+
     pub fn set_bwe_bitrate(&mut self, minimum: Bitrate, desired: Bitrate) {
         if let Some(bwe) = self.bwe.as_mut() {
             bwe.set_bitrate(minimum, desired);
@@ -1487,6 +1508,7 @@ impl Session {
         };
         let is_overuse = bwe.is_overusing();
         let minimum = bwe.minimum_bitrate();
+        let estimator_pacing = bwe.pacing();
 
         let has_active_media = self.has_active_outgoing_media();
 
@@ -1496,7 +1518,14 @@ impl Session {
                 .calculate(has_active_media, current_estimate, is_overuse, minimum);
 
         self.pacer.set_padding_rate(result.padding_rate);
-        self.pacer.set_pacing_rate(result.pacing_rate);
+        match estimator_pacing {
+            Some((pacing_rate, max_burst)) => {
+                self.pacer
+                    .set_pacing_rate(pacing_rate.max(result.padding_rate));
+                self.pacer.set_max_burst(max_burst);
+            }
+            None => self.pacer.set_pacing_rate(result.pacing_rate),
+        }
     }
 
     fn has_active_outgoing_media(&self) -> bool {

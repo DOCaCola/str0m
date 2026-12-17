@@ -13,4 +13,5 @@ mod minimum;
 mod probes;
 mod queue_time;
 mod recovery;
+mod screen_content;
 mod simple;

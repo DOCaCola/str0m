@@ -29,6 +29,7 @@ mod loss_controller;
 mod macros;
 mod probe;
 mod robust_throughput_estimator;
+mod screen;
 mod smoother;
 mod time;
 
@@ -38,6 +39,7 @@ use link_capacity_estimator::LinkCapacityEstimator;
 use loss_controller::{LossController, LossControllerState};
 use macros::log_loss;
 use robust_throughput_estimator::RobustThroughputEstimator;
+use screen::ScreenContentEstimator;
 use smoother::EstimateSmoother;
 
 pub(crate) use macros::{log_pacer_media_debt, log_pacer_padding_debt};
@@ -54,17 +56,36 @@ pub(crate) use probe::ProbeClusterConfig;
 const STARTUP_PHASE: Duration = Duration::from_secs(2);
 
 pub struct Bwe {
-    bwe: SendSideBandwidthEstimator,
+    estimator: Estimator,
     desired_bitrate: Bitrate,
     minimum_bitrate: Bitrate,
     smoother: EstimateSmoother,
 }
 
+/// The controller that turns transport-wide feedback into the estimate.
+// A session holds one estimator, so the size of the variants does not matter.
+#[allow(clippy::large_enum_variant)]
+enum Estimator {
+    Googcc(SendSideBandwidthEstimator),
+    ScreenContent(ScreenContentEstimator),
+}
+
 impl Bwe {
     pub fn new(initial: Bitrate) -> Self {
-        let send_side_bwe = SendSideBandwidthEstimator::new(initial);
+        Self::with_estimator(Estimator::Googcc(SendSideBandwidthEstimator::new(initial)))
+    }
+
+    /// A bandwidth estimate tuned for screen content.
+    pub fn new_screen_content(initial: Bitrate) -> Self {
+        Self::with_estimator(Estimator::ScreenContent(ScreenContentEstimator::new(
+            initial,
+            Bitrate::ZERO,
+        )))
+    }
+
+    fn with_estimator(estimator: Estimator) -> Self {
         Bwe {
-            bwe: send_side_bwe,
+            estimator,
             desired_bitrate: Bitrate::ZERO,
             minimum_bitrate: Bitrate::ZERO,
             smoother: EstimateSmoother::new(),
@@ -72,23 +93,37 @@ impl Bwe {
     }
 
     pub fn handle_timeout(&mut self, now: Instant, do_probe: bool) -> Option<ProbeClusterConfig> {
-        let result = self.bwe.handle_timeout(self.desired_bitrate, do_probe, now);
-        if let Some(estimate) = self.bwe.last_estimate() {
+        // The screen content estimator grows without probes and has no timers.
+        let result = match &mut self.estimator {
+            Estimator::Googcc(bwe) => bwe.handle_timeout(self.desired_bitrate, do_probe, now),
+            Estimator::ScreenContent(_) => None,
+        };
+        if let Some(estimate) = self.last_estimate() {
             self.smoother.record(now, estimate);
         }
         result
     }
 
     pub fn start_probe(&mut self, config: ProbeClusterConfig, now: Instant) -> bool {
-        self.bwe.start_probe(config, now)
+        match &mut self.estimator {
+            Estimator::Googcc(bwe) => bwe.start_probe(config, now),
+            Estimator::ScreenContent(_) => false,
+        }
     }
 
     pub fn end_probe(&mut self, now: Instant, cluster_id: TwccClusterId) {
-        self.bwe.end_probe(now, cluster_id);
+        if let Estimator::Googcc(bwe) = &mut self.estimator {
+            bwe.end_probe(now, cluster_id);
+        }
     }
 
     pub fn reset(&mut self, init_bitrate: Bitrate) {
-        self.bwe.reset(init_bitrate);
+        match &mut self.estimator {
+            Estimator::Googcc(bwe) => bwe.reset(init_bitrate),
+            Estimator::ScreenContent(bwe) => {
+                *bwe = ScreenContentEstimator::new(init_bitrate, self.desired_bitrate)
+            }
+        }
     }
 
     pub fn update<'t>(
@@ -96,7 +131,17 @@ impl Bwe {
         records: impl Iterator<Item = &'t crate::rtp_::TwccSendRecord>,
         now: Instant,
     ) {
-        self.bwe.update(records, now);
+        match &mut self.estimator {
+            Estimator::Googcc(bwe) => bwe.update(records, now),
+            Estimator::ScreenContent(bwe) => bwe.update(records, now),
+        }
+    }
+
+    /// A round trip measured outside transport-wide feedback, from a receiver report or ICE.
+    pub fn on_round_trip(&mut self, rtt: Duration, now: Instant) {
+        if let Estimator::ScreenContent(bwe) = &mut self.estimator {
+            bwe.on_round_trip(rtt, now);
+        }
     }
 
     pub fn poll_estimate(&mut self, smoothing: bool) -> Option<Bitrate> {
@@ -104,31 +149,54 @@ impl Bwe {
     }
 
     pub fn poll_timeout(&self) -> (Option<Instant>, Reason) {
-        self.bwe.poll_timeout()
-    }
-
-    pub fn last_estimate(&self) -> Option<Bitrate> {
-        self.bwe.last_estimate()
-    }
-
-    pub fn on_media_sent(&mut self, payload_size: DataSize, is_padding: bool, now: Instant) {
-        if !is_padding {
-            // Update ALR detector with media bytes sent
-            self.bwe.on_media_sent(payload_size, now);
+        match &self.estimator {
+            Estimator::Googcc(bwe) => bwe.poll_timeout(),
+            Estimator::ScreenContent(_) => (None, Reason::BweDelayControl),
         }
     }
 
-    pub fn on_twcc_packet_sent(&mut self, now: Instant) {
-        self.bwe.rtt_backoff.on_packet_sent(now);
+    pub fn last_estimate(&self) -> Option<Bitrate> {
+        match &self.estimator {
+            Estimator::Googcc(bwe) => bwe.last_estimate(),
+            Estimator::ScreenContent(bwe) => Some(bwe.last_estimate()),
+        }
+    }
+
+    pub fn on_media_sent(&mut self, payload_size: DataSize, is_padding: bool, now: Instant) {
+        if let (false, Estimator::Googcc(bwe)) = (is_padding, &mut self.estimator) {
+            // Update ALR detector with media bytes sent
+            bwe.on_media_sent(payload_size, now);
+        }
+    }
+
+    pub fn on_twcc_packet_sent(&mut self, size: usize, now: Instant) {
+        match &mut self.estimator {
+            Estimator::Googcc(bwe) => bwe.rtt_backoff.on_packet_sent(now),
+            Estimator::ScreenContent(bwe) => bwe.on_packet_sent(size, now),
+        }
     }
 
     pub fn is_overusing(&self) -> bool {
-        self.bwe.is_overusing()
+        match &self.estimator {
+            Estimator::Googcc(bwe) => bwe.is_overusing(),
+            Estimator::ScreenContent(bwe) => bwe.is_overusing(),
+        }
+    }
+
+    /// The pacing rate and the largest burst, when the estimator decides them.
+    pub fn pacing(&self) -> Option<(Bitrate, DataSize)> {
+        match &self.estimator {
+            Estimator::Googcc(_) => None,
+            Estimator::ScreenContent(bwe) => Some(bwe.pacing()),
+        }
     }
 
     pub fn set_bitrate(&mut self, minimum: Bitrate, desired: Bitrate) {
         self.minimum_bitrate = minimum.min(desired);
         self.desired_bitrate = desired;
+        if let Estimator::ScreenContent(bwe) = &mut self.estimator {
+            bwe.set_desired_bitrate(desired);
+        }
     }
 
     pub fn minimum_bitrate(&self) -> Bitrate {
@@ -587,12 +655,12 @@ mod test {
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
         let mut bwe = Bwe::new(Bitrate::kbps(100));
-        bwe.on_twcc_packet_sent(start);
-        bwe.on_twcc_packet_sent(at(3000));
+        bwe.on_twcc_packet_sent(240, start);
+        bwe.on_twcc_packet_sent(240, at(3000));
         bwe.handle_timeout(at(3500), false);
         assert_eq!(bwe.last_estimate(), Some(Bitrate::kbps(100)));
 
-        bwe.on_twcc_packet_sent(at(3501));
+        bwe.on_twcc_packet_sent(240, at(3501));
         bwe.handle_timeout(at(3501), false);
         assert_eq!(bwe.last_estimate(), Some(Bitrate::kbps(80)));
         let lost = TwccSendRecord::test_new(TwccPacketId::new(1u64), start, 240, at(4500), None);
@@ -602,7 +670,7 @@ mod test {
         bwe.handle_timeout(at(4501), false);
         assert_eq!(bwe.last_estimate(), Some(Bitrate::kbps(64)));
 
-        bwe.on_twcc_packet_sent(at(4502));
+        bwe.on_twcc_packet_sent(240, at(4502));
         let ack = TwccSendRecord::test_new(
             TwccPacketId::new(2u64),
             at(4502),
@@ -632,9 +700,12 @@ mod test {
         let early = ack(2u64, 100, 1000);
         let late = ack(1u64, 0, 3000);
         bwe.update([&late, &early].into_iter(), at(5000));
-        assert!(bwe.bwe.rtt_backoff.target.is_none());
+        let Estimator::Googcc(googcc) = &mut bwe.estimator else {
+            unreachable!("Bwe::new uses GoogCC");
+        };
+        assert!(googcc.rtt_backoff.target.is_none());
 
-        let backoff = &mut bwe.bwe.rtt_backoff;
+        let backoff = &mut googcc.rtt_backoff;
         backoff.on_packet_sent(at(5101));
         backoff.update(at(5101), Some(Bitrate::kbps(100)), Some(Bitrate::kbps(70)));
         assert_eq!(backoff.target, Some(Bitrate::kbps(70)));
