@@ -607,15 +607,15 @@ impl ScreenContentEstimator {
         let queue_ms = self.queue_ms();
         if let Some(queue) = &mut self.shallow_queue {
             let loaded = total >= 20 && self.acked_bps >= 0.9 * self.target;
-            if loaded && loss_rate < 0.02 && queue_ms < queue.clean_delay_ms(self.target) {
+            if loss_rate >= 0.02 || queue_ms >= queue.clean_delay_ms(self.target) {
+                queue.clean = Duration::ZERO;
+            } else if loaded {
                 // Don't count a long pause between two reports as time under load.
                 let active = elapsed.min(Duration::from_millis(250));
                 queue.clean = (queue.clean + active).min(SHALLOW_RECOVERY);
                 if queue.clean == SHALLOW_RECOVERY && self.acked_bps > 1.05 * queue.delivered_bps {
                     self.shallow_queue = None;
                 }
-            } else {
-                queue.clean = Duration::ZERO;
             }
         }
 
@@ -644,9 +644,18 @@ impl ScreenContentEstimator {
                 self.had_overuse = true;
                 if queue_ms < SHALLOW_QUEUE_MS {
                     let burst = self.pacing().1.as_bytes_f64();
+                    // A burst just after idle can overflow a short queue before the
+                    // smoothed rate has a full window of traffic. The short window
+                    // can already show how much of that burst got through.
+                    let resumed = self.idle_exit.is_some_and(|exit| now - exit < RATE_WINDOW);
+                    let delivered_bps = if resumed {
+                        self.acked_bps.max(self.fast_acked_bps)
+                    } else {
+                        self.acked_bps
+                    };
                     self.shallow_queue = Some(ShallowQueue {
                         burst_bytes: (burst / 2.0).max(MIN_BURST_BYTES),
-                        delivered_bps: self.acked_bps,
+                        delivered_bps,
                         clean: Duration::ZERO,
                     });
                 }
@@ -1665,6 +1674,34 @@ mod test {
         assert_eq!(sim.bwe.shallow_queue.unwrap().clean, ms(250.0));
         report(&mut sim, 50.0);
         assert_eq!(sim.bwe.shallow_queue.unwrap().clean, Duration::ZERO);
+    }
+
+    #[test]
+    fn loss_just_after_idle_uses_the_rate_of_the_burst() {
+        let mut sim = Sim::new(3.0, 20.0);
+        for i in 0..8 {
+            let at = 250.0 * f64::from(i);
+            let seq = sim.send(at, 500);
+            sim.feedback(at + 10.0, &[(seq, Some(at + 5.0))]);
+        }
+        assert!(sim.bwe.was_idle);
+
+        // A 4 Mbps burst fills the short window but the smoothed rate still
+        // includes the idle screen when loss is reported.
+        for batch in 0..4 {
+            let at = 1810.0 + f64::from(batch) * 50.0;
+            let packets: Vec<_> = (0..25)
+                .map(|i| {
+                    let send = at + f64::from(i) * 2.0;
+                    let arrived = batch != 3 || i >= 11;
+                    (sim.send(send, 1000), arrived.then_some(send + 5.0))
+                })
+                .collect();
+            sim.feedback(at + 55.0, &packets);
+        }
+        let queue = sim.bwe.shallow_queue.unwrap();
+        assert!(sim.bwe.fast_acked_bps > sim.bwe.acked_bps);
+        assert_eq!(queue.delivered_bps, sim.bwe.fast_acked_bps);
     }
 
     #[test]
