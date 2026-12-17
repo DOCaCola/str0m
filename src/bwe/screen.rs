@@ -607,9 +607,14 @@ impl ScreenContentEstimator {
         let queue_ms = self.queue_ms();
         if let Some(queue) = &mut self.shallow_queue {
             let loaded = total >= 20 && self.acked_bps >= 0.9 * self.target;
-            if loss_rate >= 0.02 || queue_ms >= queue.clean_delay_ms(self.target) {
+            // Isolated misses need not mean that a burst overflowed the queue.
+            // If delivery keeps up and delay stays low, pause a probe until
+            // the next low-loss window instead of starting it over.
+            let falling_behind = self.acked_bps < 0.9 * self.sent.bps;
+            let loss_overuse = loss_rate > 0.08 || (loss_rate >= 0.02 && falling_behind);
+            if loss_overuse || queue_ms >= queue.clean_delay_ms(self.target) {
                 queue.clean = Duration::ZERO;
-            } else if loaded {
+            } else if loaded && loss_rate < 0.02 {
                 // Don't count a long pause between two reports as time under load.
                 let active = elapsed.min(Duration::from_millis(250));
                 queue.clean = (queue.clean + active).min(SHALLOW_RECOVERY);
@@ -1702,6 +1707,25 @@ mod test {
         let queue = sim.bwe.shallow_queue.unwrap();
         assert!(sim.bwe.fast_acked_bps > sim.bwe.acked_bps);
         assert_eq!(queue.delivered_bps, sim.bwe.fast_acked_bps);
+    }
+
+    #[test]
+    fn moderate_loss_pauses_a_probe_while_delivery_keeps_up() {
+        let mut sim = Sim::new(4.0, 20.0);
+        sim.bwe.shallow_queue = Some(ShallowQueue {
+            burst_bytes: 4000.0,
+            delivered_bps: 4e6,
+            clean: ms(500.0),
+        });
+        sim.bwe.acked_bps = 4e6;
+        sim.bwe.sent.bps = 4.2e6;
+        sim.bwe.update_loss_target(97, 3, sim.at(0.0));
+        assert_eq!(sim.bwe.shallow_queue.unwrap().clean, ms(500.0));
+        sim.bwe.update_loss_target(100, 0, sim.at(150.0));
+        assert_eq!(sim.bwe.shallow_queue.unwrap().clean, ms(650.0));
+        sim.bwe.sent.bps = 5e6;
+        sim.bwe.update_loss_target(97, 3, sim.at(300.0));
+        assert_eq!(sim.bwe.shallow_queue.unwrap().clean, Duration::ZERO);
     }
 
     #[test]
