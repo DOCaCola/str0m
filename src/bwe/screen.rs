@@ -803,6 +803,12 @@ impl ScreenContentEstimator {
                 at: now,
                 delivered_bps,
             });
+            debug!(
+                before_kbps = (before / 1000.0) as u64,
+                target_kbps = (self.target / 1000.0) as u64,
+                delivered_kbps = (delivered_bps / 1000.0) as u64,
+                "screen content estimate deep cut"
+            );
         }
     }
 
