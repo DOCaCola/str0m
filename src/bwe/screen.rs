@@ -12,7 +12,7 @@
 //! Its signals are:
 //!
 //! - the sent rate, in 20 ms buckets, and the acknowledged rate, by arrival at the receiver in
-//!   10 ms buckets with pauses between arrivals counted as at most 50 ms, both smoothed over
+//!   10 ms buckets with pauses between arrivals counted as at most 120 ms, both smoothed over
 //!   350 ms, plus a raw acknowledged rate over 120 ms,
 //! - a trendline of the delay variation between groups of packets sent within 5 ms and received
 //!   within 35 ms, which signals overuse after 85 ms of a rising trend,
@@ -35,10 +35,11 @@ const SENT_BUCKET: Duration = Duration::from_millis(20);
 /// Acknowledged packets count by their arrival at the receiver. A pause in feedback then leaves
 /// the rate alone, and packets that arrive in a burst after a stall count at the rate they came.
 const ARRIVAL_BUCKET: Duration = Duration::from_millis(10);
-/// A longer pause between arrivals counts as this long. A stall of the receiving link, as on
-/// Wi-Fi, delivers nothing for its duration and says nothing about the rate the link delivers at.
-/// Packets at the lowest estimate, or frames at 20 fps, arrive closer together.
-const ARRIVAL_GAP: Duration = Duration::from_millis(50);
+/// A longer pause between arrivals counts as this long. Wi-Fi pauses for up to about a beacon
+/// interval of 102 ms in normal operation, and those pauses belong to the rate it delivers. A
+/// longer stall, as on a scan or a roam, delivers nothing for its duration and says nothing about
+/// the rate the link delivers at.
+const ARRIVAL_GAP: Duration = Duration::from_millis(120);
 const RATE_WINDOW: Duration = Duration::from_millis(350);
 const FAST_RATE_WINDOW: Duration = Duration::from_millis(120);
 /// Without samples in the window, a rate spans back to the newest sample up to this old.
