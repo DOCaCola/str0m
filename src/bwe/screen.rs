@@ -12,8 +12,8 @@
 //! Its signals are:
 //!
 //! - the sent rate, in 20 ms buckets, and the acknowledged rate, by arrival at the receiver in
-//!   10 ms buckets with pauses between arrivals counted as at most 120 ms, both smoothed over
-//!   350 ms, plus a raw acknowledged rate over 120 ms,
+//!   10 ms buckets without stalls of the receiving link, both smoothed over 350 ms, plus a raw
+//!   acknowledged rate over 120 ms,
 //! - a trendline of the delay variation between groups of packets sent within 5 ms and received
 //!   within 35 ms, which signals overuse after 85 ms of a rising trend,
 //! - the queue delay, the one-way delay of the newest acknowledged packet above the minimum of two
@@ -35,10 +35,11 @@ const SENT_BUCKET: Duration = Duration::from_millis(20);
 /// Acknowledged packets count by their arrival at the receiver. A pause in feedback then leaves
 /// the rate alone, and packets that arrive in a burst after a stall count at the rate they came.
 const ARRIVAL_BUCKET: Duration = Duration::from_millis(10);
-/// A longer pause between arrivals counts as this long. Wi-Fi pauses for up to about a beacon
-/// interval of 102 ms in normal operation, and those pauses belong to the rate it delivers. A
-/// longer stall, as on a scan or a roam, delivers nothing for its duration and says nothing about
-/// the rate the link delivers at.
+/// Wi-Fi pauses for up to about a beacon interval of 102 ms in normal operation, and those pauses
+/// belong to the rate it delivers. A longer pause between arrivals counts only as long as the
+/// sender paused between those packets. While the sender kept sending, the pause is a stall of the
+/// link, as on a scan or a roam, which delivers nothing for its duration and says nothing about the
+/// rate the link delivers at.
 const ARRIVAL_GAP: Duration = Duration::from_millis(120);
 const RATE_WINDOW: Duration = Duration::from_millis(350);
 const FAST_RATE_WINDOW: Duration = Duration::from_millis(120);
@@ -324,7 +325,7 @@ impl ScreenContentEstimator {
             let send = record.local_send_time();
             let size = record.size() as u64;
             acked_bytes += size;
-            self.acked_samples.add(arrival, size, ARRIVAL_BUCKET);
+            self.acked_samples.add(arrival, send, size, ARRIVAL_BUCKET);
             self.newest_arrival = self.newest_arrival.max(Some(arrival));
             received += 1;
             if previous_highest.is_some_and(|highest| seq <= highest) {
@@ -828,66 +829,84 @@ fn smooth(smoothed: f64, sample: f64) -> f64 {
 /// Byte counts in buckets by time, for rates over a trailing window.
 #[derive(Default)]
 struct RateWindow {
-    samples: VecDeque<(Instant, u64)>,
+    samples: VecDeque<RateSample>,
     bucket_start: Option<Instant>,
 }
 
+#[derive(Clone, Copy)]
+struct RateSample {
+    /// The latest time of the bucket's packets.
+    at: Instant,
+    /// The latest send time of the bucket's packets.
+    sent: Instant,
+    bytes: u64,
+}
+
 impl RateWindow {
-    /// Adds the bytes to the newest bucket while `at` lies within `bucket` after its start, and
-    /// otherwise starts a new bucket. A bucket's time is its latest addition. Returns whether a new
+    /// Adds the bytes of a packet at `at`, sent at `sent`, to the newest bucket while `at` lies
+    /// within `bucket` after its start, and otherwise starts a new bucket. Returns whether a new
     /// bucket started.
-    fn add(&mut self, at: Instant, bytes: u64, bucket: Duration) -> bool {
+    fn add(&mut self, at: Instant, sent: Instant, bytes: u64, bucket: Duration) -> bool {
         let in_bucket = self
             .bucket_start
             .is_some_and(|start| at >= start && at - start < bucket);
         if let (true, Some(last)) = (in_bucket, self.samples.back_mut()) {
-            *last = (last.0.max(at), last.1 + bytes);
+            last.at = last.at.max(at);
+            last.sent = last.sent.max(sent);
+            last.bytes += bytes;
             return false;
         }
         if self.samples.len() == RATE_SAMPLES {
             self.samples.pop_front();
         }
-        self.samples.push_back((at, bytes));
+        self.samples.push_back(RateSample { at, sent, bytes });
         self.bucket_start = Some(at);
         true
     }
 
     /// The bytes after the oldest sample within `window` before `now`, over the time since that
     /// sample. Without such a sample, the span starts at the newest sample up to 1 s old. With
-    /// `longest_gap`, a pause between samples counts as at most that long.
+    /// `longest_gap`, a longer pause between samples counts only as long as the sender paused
+    /// between them.
     fn rate(&self, now: Instant, window: Duration, longest_gap: Option<Duration>) -> Option<f64> {
-        let earlier = || {
-            self.samples
-                .iter()
-                .map(|&(at, _)| at)
-                .filter(|&at| at < now)
-        };
+        let earlier = || self.samples.iter().filter(|sample| sample.at < now);
         let start = earlier()
-            .filter(|&at| now - at <= window)
-            .min()
-            .or_else(|| earlier().filter(|&at| now - at <= RATE_FALLBACK_AGE).max())?;
+            .filter(|sample| now - sample.at <= window)
+            .min_by_key(|sample| sample.at)
+            .or_else(|| {
+                earlier()
+                    .filter(|sample| now - sample.at <= RATE_FALLBACK_AGE)
+                    .max_by_key(|sample| sample.at)
+            })?;
         let in_span = || {
             self.samples
                 .iter()
-                .filter(move |&&(at, _)| at > start && at <= now)
+                .filter(move |sample| sample.at > start.at && sample.at <= now)
         };
         let span = match longest_gap {
-            None => now - start,
+            None => now - start.at,
             Some(longest_gap) => {
                 // A sample out of order adds no time.
-                let mut previous = start;
+                let mut previous = *start;
                 let mut span = Duration::ZERO;
-                for &(at, _) in in_span() {
-                    span += at.saturating_duration_since(previous).min(longest_gap);
-                    previous = previous.max(at);
+                for sample in in_span() {
+                    let pause = sample.at.saturating_duration_since(previous.at);
+                    span += if pause > longest_gap {
+                        pause.min(sample.sent.saturating_duration_since(previous.sent))
+                    } else {
+                        pause
+                    };
+                    if sample.at > previous.at {
+                        previous = *sample;
+                    }
                 }
-                span + now.saturating_duration_since(previous).min(longest_gap)
+                span
             }
         };
         if span < MIN_RATE_SPAN {
             return None;
         }
-        let bytes: u64 = in_span().map(|&(_, bytes)| bytes).sum();
+        let bytes: u64 = in_span().map(|sample| sample.bytes).sum();
         (bytes > 0).then(|| bytes as f64 * 8.0 / span.as_secs_f64())
     }
 }
@@ -902,7 +921,7 @@ struct SentRate {
 
 impl SentRate {
     fn on_packet_sent(&mut self, bytes: u64, now: Instant) {
-        if !self.samples.add(now, bytes, SENT_BUCKET) {
+        if !self.samples.add(now, now, bytes, SENT_BUCKET) {
             return;
         }
         if let Some(rate) = self.samples.rate(now, RATE_WINDOW, None) {
@@ -1544,7 +1563,8 @@ mod test {
     fn a_stall_of_the_receiving_link_cuts_by_the_rate_after_it() {
         // 15 Mbps of screen content on a 100 Mbps LAN with a 50 Mbps estimate. The receiver's
         // Wi-Fi then holds every packet for 900 ms, drops two of five and delivers the rest in a
-        // burst. Feedback pauses with the stall.
+        // burst. Feedback pauses with the stall, and the first report after it holds a single
+        // packet.
         let mut sim = Sim::new(50.0, 50.0);
         let (stall_start_ms, stall_end_ms) = (4000.0, 4900.0);
         let packet_ms = 1200.0 * 8.0 / 100e6 * 1000.0;
@@ -1554,6 +1574,7 @@ mod test {
         let mut next_report = 0;
         let mut last_feedback_ms = 0.0;
         let mut lowest_mbps = f64::MAX;
+        let mut reported_resume = false;
         let mut frame = 0;
         loop {
             let now_ms = 1000.0 + f64::from(frame) * 1000.0 / 60.0;
@@ -1578,6 +1599,16 @@ mod test {
                 arrivals.push(Some(link_free_ms + 1.0));
             }
 
+            let resumed = (next_report..arrivals.len())
+                .find(|&seq| arrivals[seq].is_some_and(|at| at >= stall_end_ms && at <= now_ms));
+            if let (false, Some(first)) = (reported_resume, resumed) {
+                let packets: Vec<_> = (next_report..=first)
+                    .map(|seq| (seq as u64, arrivals[seq].filter(|&at| at <= now_ms)))
+                    .collect();
+                sim.feedback(arrivals[first].unwrap() + 0.5, &packets);
+                next_report = first + 1;
+                reported_resume = true;
+            }
             let newest_arrived = (next_report..arrivals.len())
                 .rev()
                 .find(|&seq| arrivals[seq].is_some_and(|at| at <= now_ms));
