@@ -7,7 +7,12 @@
 //! across idle periods and ignores delay noise while the sender is nearly idle. It grows without
 //! sending probe packets, bounded by a multiple of the acknowledged rate that never lowers the
 //! estimate. After a shallow queue overflows, a separate limit holds the target near the delivered
-//! rate and rises as low-loss feedback arrives under load.
+//! rate and rises as low-loss feedback arrives under load. After a cut to less than two thirds of
+//! the estimate, the estimate climbs back to 85 percent of the rate delivered before the cut within
+//! seconds, as long as the sender fills it and delivery keeps up on a calm path. libwebrtc sends a
+//! probe at 85 percent of the earlier estimate after such a drop. Here the frames themselves carry
+//! the test, and the delivered rate keeps an estimate that outgrew the path while the screen sent
+//! little from setting the goal.
 //!
 //! Its signals are:
 //!
@@ -78,6 +83,15 @@ const MIN_BURST_BYTES: f64 = 2400.0;
 /// Time under load to probe from 90 to 110 percent of the delivered rate.
 const SHALLOW_RECOVERY: Duration = Duration::from_secs(2);
 
+/// A cut below this fraction of the estimate before it is a deep cut.
+const DEEP_CUT: f64 = 0.66;
+/// After a deep cut the estimate may climb back to this fraction of the rate delivered before it.
+const DEEP_CUT_RETURN: f64 = 0.85;
+/// The fast climb back stays open this long after the latest deep cut.
+const DEEP_CUT_WINDOW: Duration = Duration::from_secs(5);
+/// Growth per second of the climb back. Feedback every 50 ms then raises it by 7 percent a step.
+const DEEP_CUT_GROWTH: f64 = 4.0;
+
 /// Estimator state that decides how the delay target moves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RateState {
@@ -111,6 +125,14 @@ impl ShallowQueue {
     }
 }
 
+/// A cut of the estimate to less than two thirds of it.
+#[derive(Clone, Copy)]
+struct DeepCut {
+    at: Instant,
+    /// The acknowledged rate when the cut came. It leaves out stalls of the receiving link.
+    delivered_bps: f64,
+}
+
 /// Bandwidth estimator for screen content, driven by transport-wide feedback.
 pub(crate) struct ScreenContentEstimator {
     min_bps: f64,
@@ -141,6 +163,8 @@ pub(crate) struct ScreenContentEstimator {
     /// Set by a cut and cleared after a calm period. It slows growth and tightens its cap.
     had_overuse: bool,
     shallow_queue: Option<ShallowQueue>,
+    /// The latest deep cut within the last 5 s.
+    deep_cut: Option<DeepCut>,
     was_idle: bool,
     idle_exit: Option<Instant>,
     /// Growth may double per second until then, after true idle on a clean path.
@@ -181,6 +205,7 @@ impl ScreenContentEstimator {
             rate_state: RateState::Increase,
             had_overuse: false,
             shallow_queue: None,
+            deep_cut: None,
             was_idle: false,
             idle_exit: None,
             fast_ramp_until: None,
@@ -557,7 +582,12 @@ impl ScreenContentEstimator {
         };
         let near_cut =
             self.had_overuse && since_decrease.is_some_and(|since| since < near_cut_window);
-        let mut next = if near_cut {
+        // A deep cut measured the rate the path delivers. Within 85 percent of it the estimate
+        // grows additively until the window ends, as libwebrtc does near its link capacity.
+        self.deep_cut = self.deep_cut.filter(|cut| now - cut.at <= DEEP_CUT_WINDOW);
+        let deep_cut_goal = self.deep_cut.map(|cut| DEEP_CUT_RETURN * cut.delivered_bps);
+        let near_capacity = deep_cut_goal.is_some_and(|goal| self.delay_target >= goal);
+        let mut next = if near_cut || near_capacity {
             self.delay_target + 60_000.0 * dt
         } else {
             let mut growth_per_second = if !self.had_overuse {
@@ -584,6 +614,19 @@ impl ScreenContentEstimator {
             }
             self.delay_target * growth_per_second.powf(dt) + 120_000.0 * dt
         };
+
+        // Below that, each step of the climb back needs feedback that delivery kept up with
+        // frames at the previous step.
+        let sent = self.sent.bps;
+        if let (false, false, Some(goal)) = (near_cut, near_capacity, deep_cut_goal) {
+            if queue_ms < 20.0
+                && self.loss_rate < 0.02
+                && sent >= 0.6 * self.delay_target
+                && self.acked_bps >= 0.9 * sent
+            {
+                next = next.max((self.delay_target * DEEP_CUT_GROWTH.powf(dt)).min(goal));
+            }
+        }
 
         let acked = self.acked_bps;
         if acked > 0.0 {
@@ -748,7 +791,19 @@ impl ScreenContentEstimator {
                 .max(self.clamp(0.55 * self.delay_target));
             combined = combined.min(drain);
         }
+        let before = self.target;
         self.target = self.clamp(combined);
+        if self.target < DEEP_CUT * before && self.acked_bps > 0.0 {
+            // A cut that follows a deep cut keeps the rate delivered before both.
+            let delivered_bps = self
+                .deep_cut
+                .filter(|cut| now - cut.at <= DEEP_CUT_WINDOW)
+                .map_or(self.acked_bps, |cut| cut.delivered_bps.max(self.acked_bps));
+            self.deep_cut = Some(DeepCut {
+                at: now,
+                delivered_bps,
+            });
+        }
     }
 
     /// Sending something, but less than 0.5 Mbps and less than half of both targets.
@@ -1628,6 +1683,46 @@ mod test {
             (6.0..20.0).contains(&lowest_mbps),
             "lowest {lowest_mbps} Mbps"
         );
+    }
+
+    #[test]
+    fn a_deep_cut_climbs_back_while_delivery_keeps_up() {
+        // 20 Mbps delivered on a path with 10 ms one way, then a cut from 30 to 4 Mbps. Frames
+        // fill the estimate, and the path delivers them.
+        let mut sim = Sim::new(20.0, 50.0);
+        let mut time_ms = 1000.0;
+        sim.ramp_to_desired(&mut time_ms, 10.0);
+        sim.bwe.delay_target = 4e6;
+        sim.bwe.target = 30e6;
+        sim.bwe.had_overuse = true;
+        sim.bwe.rate_state = RateState::Decrease;
+        sim.bwe.last_decrease = Some(sim.at(time_ms));
+        sim.bwe.update_target(sim.at(time_ms));
+        assert_eq!(sim.bwe.deep_cut.unwrap().delivered_bps, sim.bwe.acked_bps);
+
+        let cut_ms = time_ms;
+        let mut climbed_ms = None;
+        let mut highest_mbps: f64 = 0.0;
+        while time_ms < cut_ms + 4000.0 {
+            let packets = (sim.bwe.target / 8.0 * 0.020 / 1250.0) as u32;
+            let sent: Vec<_> = (0..packets)
+                .map(|i| {
+                    let send_ms = time_ms + f64::from(i) * 0.4;
+                    (sim.send(send_ms, 1250), Some(send_ms + 10.0))
+                })
+                .collect();
+            time_ms += 20.0;
+            sim.feedback(time_ms, &sent);
+            if sim.target_mbps() >= 16.5 && climbed_ms.is_none() {
+                climbed_ms = Some(time_ms - cut_ms);
+            }
+            highest_mbps = highest_mbps.max(sim.target_mbps());
+        }
+        // Growth at 2 and then 1.65 times per second would need about 3 s.
+        let climbed_ms = climbed_ms.unwrap();
+        assert!(climbed_ms <= 1500.0, "{climbed_ms} ms");
+        // Close to the delivered rate the estimate grows additively.
+        assert!(highest_mbps <= 17.5, "{highest_mbps} Mbps");
     }
 
     #[test]
