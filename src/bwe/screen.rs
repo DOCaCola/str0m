@@ -896,6 +896,8 @@ struct RateWindow {
 
 #[derive(Clone, Copy)]
 struct RateSample {
+    /// The time of the packet that started the bucket.
+    first: Instant,
     /// The latest time of the bucket's packets.
     at: Instant,
     /// The latest send time of the bucket's packets.
@@ -920,7 +922,12 @@ impl RateWindow {
         if self.samples.len() == RATE_SAMPLES {
             self.samples.pop_front();
         }
-        self.samples.push_back(RateSample { at, sent, bytes });
+        self.samples.push_back(RateSample {
+            first: at,
+            at,
+            sent,
+            bytes,
+        });
         self.bucket_start = Some(at);
         true
     }
@@ -928,7 +935,8 @@ impl RateWindow {
     /// The bytes after the oldest sample within `window` before `now`, over the time since that
     /// sample. Without such a sample, the span starts at the newest sample up to 1 s old. With
     /// `longest_gap`, a longer pause between samples counts only as long as the sender paused
-    /// between them.
+    /// between them, and the longest silence between the buckets at most as long as the sender
+    /// paused or the second longest silence.
     fn rate(&self, now: Instant, window: Duration, longest_gap: Option<Duration>) -> Option<f64> {
         let earlier = || self.samples.iter().filter(|sample| sample.at < now);
         let start = earlier()
@@ -947,21 +955,46 @@ impl RateWindow {
         let span = match longest_gap {
             None => now - start.at,
             Some(longest_gap) => {
-                // A sample out of order adds no time.
+                // A silence in arrivals while the sender kept sending is a hold of the path,
+                // which says nothing about its rate. As in libwebrtc's throughput estimator, the
+                // longest silence is measured against the second longest, so a single hold of a
+                // Wi-Fi link drops out while evenly spaced arrivals on a slow link stay. A queue
+                // that drains at the rate of the path leaves almost no silence, so its rate
+                // stays as measured. A sample out of order adds no time.
                 let mut previous = *start;
                 let mut span = Duration::ZERO;
+                let mut longest_silence = Duration::ZERO;
+                let mut longest_pause = Duration::ZERO;
+                let mut longest_counted = Duration::ZERO;
+                let mut longest_sender_pause = Duration::ZERO;
+                let mut second_longest_silence = Duration::ZERO;
                 for sample in in_span() {
                     let pause = sample.at.saturating_duration_since(previous.at);
-                    span += if pause > longest_gap {
-                        pause.min(sample.sent.saturating_duration_since(previous.sent))
+                    let silence = sample.first.saturating_duration_since(previous.at);
+                    let sender_pause = sample.sent.saturating_duration_since(previous.sent);
+                    let counted = if pause > longest_gap {
+                        pause.min(sender_pause)
                     } else {
                         pause
                     };
+                    span += counted;
+                    if silence > longest_silence {
+                        second_longest_silence = longest_silence;
+                        longest_silence = silence;
+                        longest_pause = pause;
+                        longest_counted = counted;
+                        longest_sender_pause = sender_pause;
+                    } else {
+                        second_longest_silence = second_longest_silence.max(silence);
+                    }
                     if sample.at > previous.at {
                         previous = *sample;
                     }
                 }
-                span
+                let allowed_silence =
+                    longest_silence.min(longest_sender_pause.max(second_longest_silence));
+                let longest_limit = longest_pause - longest_silence + allowed_silence;
+                span - longest_counted + longest_counted.min(longest_limit)
             }
         };
         if span < MIN_RATE_SPAN {
@@ -1626,8 +1659,29 @@ mod test {
         // Wi-Fi then holds every packet for 900 ms, drops two of five and delivers the rest in a
         // burst. Feedback pauses with the stall, and the first report after it holds a single
         // packet.
+        let lowest_mbps = lowest_target_through_a_receiver_stall(900.0, true);
+        assert!(
+            (6.0..20.0).contains(&lowest_mbps),
+            "lowest {lowest_mbps} Mbps"
+        );
+    }
+
+    #[test]
+    fn a_short_hold_of_the_receiving_link_cuts_by_the_delivered_rate() {
+        // The receiver's Wi-Fi holds every packet for 100 ms without loss, just below the
+        // arrival gap the rate windows leave out. The queue rises above 75 ms, and the first
+        // report after the hold holds a single packet. The path still delivers the 15 Mbps sent.
+        let lowest_mbps = lowest_target_through_a_receiver_stall(100.0, false);
+        assert!(lowest_mbps >= 10.0, "lowest {lowest_mbps} Mbps");
+    }
+
+    /// Sends 15 Mbps of screen content on a 100 Mbps LAN with a 50 Mbps estimate while the
+    /// receiver's Wi-Fi holds every packet for `stall_ms` from 4 s and then delivers them in a
+    /// burst, with two of five lost when `lossy`. Feedback pauses with the stall, and the first
+    /// report after it holds a single packet. Returns the lowest target from the stall on.
+    fn lowest_target_through_a_receiver_stall(stall_ms: f64, lossy: bool) -> f64 {
         let mut sim = Sim::new(50.0, 50.0);
-        let (stall_start_ms, stall_end_ms) = (4000.0, 4900.0);
+        let (stall_start_ms, stall_end_ms) = (4000.0, 4000.0 + stall_ms);
         let packet_ms = 1200.0 * 8.0 / 100e6 * 1000.0;
         let mut link_free_ms = 0.0;
         let mut stalled = 0;
@@ -1650,7 +1704,7 @@ mod test {
                 let in_stall = (stall_start_ms..stall_end_ms).contains(&send_ms);
                 if in_stall {
                     stalled += 1;
-                    if stalled % 5 < 2 {
+                    if lossy && stalled % 5 < 2 {
                         arrivals.push(None);
                         continue;
                     }
@@ -1685,10 +1739,7 @@ mod test {
                 lowest_mbps = lowest_mbps.min(sim.target_mbps());
             }
         }
-        assert!(
-            (6.0..20.0).contains(&lowest_mbps),
-            "lowest {lowest_mbps} Mbps"
-        );
+        lowest_mbps
     }
 
     #[test]
