@@ -76,6 +76,16 @@ const ROUTE_CHANGE_HOLD: Duration = Duration::from_millis(600);
 
 const ROUND_TRIP_WINDOW: Duration = Duration::from_secs(5);
 
+/// A receiving link that carried nothing for this long may have put its radio to sleep. Wi-Fi
+/// power save then holds the next packets at the access point until the radio wakes for a
+/// beacon, every 100 to 300 ms.
+const LINK_IDLE_MS: f64 = 20.0;
+
+/// A link that wakes from sleep delivers the packets held for it at its full rate, so they
+/// arrive within this time of the first. A backlog that drains for longer was a queue, as
+/// behind an outage.
+const WAKE_BURST_MS: f64 = 20.0;
+
 /// A loss cut below this queue delay shows a bottleneck queue too short for the pacer's bursts.
 const SHALLOW_QUEUE_MS: f64 = 100.0;
 /// The smallest burst limit such loss cuts leave, two full packets.
@@ -153,6 +163,13 @@ pub(crate) struct ScreenContentEstimator {
     acked_bps: f64,
     /// Raw acknowledged rate over 120 ms, zero until measured.
     fast_acked_bps: f64,
+    /// The first arrival after the receiving link was last idle, when a sleeping radio woke.
+    wake_arrival: Option<Instant>,
+    /// The lowest queue delay of the packets held for the radio's wake-up. A link that wakes
+    /// from sleep delays the packets that reached it while it slept by the time left until it
+    /// woke, which builds no queue. Their queue delays count from this wait, so a queue still
+    /// counts as it grows among them.
+    wake_delay_ms: f64,
 
     groups: PacketGroups,
     trendline: Trendline,
@@ -198,6 +215,8 @@ impl ScreenContentEstimator {
             newest_arrival: None,
             acked_bps: 0.0,
             fast_acked_bps: 0.0,
+            wake_arrival: None,
+            wake_delay_ms: 0.0,
             groups: PacketGroups::default(),
             trendline: Trendline::new(),
             queue: None,
@@ -351,12 +370,14 @@ impl ScreenContentEstimator {
             let size = record.size() as u64;
             acked_bytes += size;
             self.acked_samples.add(arrival, send, size, ARRIVAL_BUCKET);
-            self.newest_arrival = self.newest_arrival.max(Some(arrival));
+            let one_way_delay_ms = signed_ms(arrival, send) - self.wake_delay(send, arrival);
+            let arrival = arrival - Duration::from_secs_f64(self.wake_delay_ms / 1000.0);
+            self.newest_arrival = self.newest_arrival.max(record.remote_recv_time());
             received += 1;
             if previous_highest.is_some_and(|highest| seq <= highest) {
                 late += 1;
             }
-            newest_one_way_delay = Some(signed_ms(arrival, send));
+            newest_one_way_delay = Some(one_way_delay_ms);
             newest_acked_send = newest_acked_send.max(Some(send));
             if let Some((group_arrival, delay_delta_ms)) = self.groups.add(send, arrival) {
                 self.trendline.update(group_arrival, delay_delta_ms);
@@ -394,6 +415,35 @@ impl ScreenContentEstimator {
         self.update_delay_target(now);
         self.update_loss_target(received, lost, now);
         self.update_target(now);
+    }
+
+    /// The delay a receiving link that woke from sleep added to a packet, in ms. A packet that
+    /// reached the link after it carried nothing for [`LINK_IDLE_MS`] woke it, and its whole
+    /// queue delay is the wait. Packets that reached the link before it woke and arrive within
+    /// [`WAKE_BURST_MS`] of the first lower the wait to their own queue delay. The whole queue
+    /// delay of any other packet counts, as for a backlog behind an outage.
+    fn wake_delay(&mut self, send: Instant, arrival: Instant) -> f64 {
+        let Some(queue) = &self.queue else {
+            return 0.0;
+        };
+        let queue_delay_ms = (signed_ms(arrival, send) - queue.base_ms()).max(0.0);
+        let link_idle = self
+            .newest_arrival
+            .is_none_or(|newest| signed_ms(arrival, newest) - queue_delay_ms >= LINK_IDLE_MS);
+        if link_idle {
+            self.wake_arrival = Some(arrival);
+            self.wake_delay_ms = queue_delay_ms;
+        }
+        let held = self.wake_arrival.is_some_and(|wake| {
+            let since_wake_ms = signed_ms(arrival, wake);
+            since_wake_ms < queue_delay_ms && since_wake_ms < WAKE_BURST_MS
+        });
+        self.wake_delay_ms = if held {
+            self.wake_delay_ms.min(queue_delay_ms)
+        } else {
+            0.0
+        };
+        self.wake_delay_ms
     }
 
     fn update_delay_target(&mut self, now: Instant) {
@@ -1244,7 +1294,7 @@ impl QueueDelay {
         } else {
             self.window_min_ms = self.window_min_ms.min(one_way_delay_ms);
         }
-        let base_ms = self.window_min_ms.min(self.previous_window_min_ms);
+        let base_ms = self.base_ms();
         let mut delay_ms = (one_way_delay_ms - base_ms).max(0.0);
 
         if (one_way_delay_ms - self.anchor_ms).abs() >= ONE_WAY_DELAY_STEP_MS {
@@ -1266,6 +1316,11 @@ impl QueueDelay {
             self.high_since = None;
         }
         self.delay_ms = delay_ms;
+    }
+
+    /// The lowest one-way delay of the current and the previous window.
+    fn base_ms(&self) -> f64 {
+        self.window_min_ms.min(self.previous_window_min_ms)
     }
 
     /// Whether the one-way delay moved recently, which makes the queue delay a live signal.
@@ -1537,7 +1592,8 @@ mod test {
         assert_eq!(sim.target_mbps(), 25.0);
 
         // 1.2 Mbps, 6 packets every 50 ms. At times the receiver stalls for 200 to 350 ms and
-        // then stamps everything sent meanwhile on wake-up.
+        // then stamps everything sent meanwhile on wake-up. The link was idle between frames, so
+        // the stall is a wake-up delay and builds no queue.
         let stalls = HashMap::from([
             (20, 200),
             (60, 280),
@@ -1593,7 +1649,7 @@ mod test {
 
         let sent_mbps = sim.bwe.sent.bps / 1e6;
         assert!((0.8..=1.8).contains(&sent_mbps), "sent {sent_mbps}");
-        assert!(highest_queue_ms >= 200.0, "queue {highest_queue_ms}");
+        assert!(highest_queue_ms < 10.0, "queue {highest_queue_ms}");
         assert!(lowest_mbps >= 15.0, "lowest {lowest_mbps}");
         assert!(sim.target_mbps() >= 15.0);
     }
@@ -1743,6 +1799,95 @@ mod test {
     }
 
     #[test]
+    fn wifi_power_save_on_a_quiet_screen_keeps_the_estimate() {
+        // A quiet screen sends frames of 5 to 100 KB at random intervals of 30 to 300 ms, about
+        // 1.5 Mbps, with a 50 Mbps estimate on a 100 Mbps LAN. The receiver's Wi-Fi sleeps after
+        // 40 ms without traffic, and the access point then holds packets until the next beacon
+        // every 204.8 ms. Nothing is lost, and the path delivers everything sent.
+        let mut sim = Sim::new(50.0, 50.0);
+        let mut time_ms = 1000.0;
+        sim.ramp_to_desired(&mut time_ms, 1.0);
+        let packet_ms = 1200.0 * 8.0 / 100e6 * 1000.0;
+        let mut random: u64 = 7;
+        let mut next_random = |range: f64| {
+            random = random
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (random >> 33) as f64 / f64::from(1u32 << 31) * range
+        };
+        let mut pending: Vec<(u64, f64)> = Vec::new();
+        let mut link_free_ms = time_ms;
+        let mut last_arrival_ms = time_ms;
+        let mut next_frame_ms = time_ms;
+        let mut next_feedback_ms = time_ms + 50.0;
+        let mut lowest_mbps = f64::MAX;
+        let end_ms = time_ms + 30_000.0;
+        while time_ms < end_ms {
+            if time_ms >= next_frame_ms {
+                let packets = (5.0 + next_random(95.0)) as usize;
+                for i in 0..packets {
+                    let send_ms = time_ms + f64::from(i as u32) * 0.05;
+                    let seq = sim.send(send_ms, 1200);
+                    let ready_ms = send_ms + 1.0;
+                    let asleep = ready_ms - last_arrival_ms > 40.0;
+                    let wake_ms = if asleep {
+                        (ready_ms / 204.8).ceil() * 204.8
+                    } else {
+                        ready_ms
+                    };
+                    link_free_ms = link_free_ms.max(wake_ms) + packet_ms;
+                    last_arrival_ms = link_free_ms;
+                    pending.push((seq, link_free_ms));
+                }
+                next_frame_ms = time_ms + 30.0 + next_random(270.0);
+            }
+            if time_ms >= next_feedback_ms {
+                let (arrived, waiting): (Vec<_>, Vec<_>) =
+                    pending.iter().partition(|&&(_, at)| at <= time_ms);
+                pending = waiting;
+                if !arrived.is_empty() {
+                    let packets: Vec<_> =
+                        arrived.iter().map(|&(seq, at)| (seq, Some(at))).collect();
+                    sim.feedback(time_ms + 1.0, &packets);
+                }
+                next_feedback_ms = time_ms + 50.0;
+                lowest_mbps = lowest_mbps.min(sim.target_mbps());
+            }
+            time_ms += 1.0;
+        }
+        assert!(lowest_mbps >= 20.0, "lowest {lowest_mbps} Mbps");
+    }
+
+    #[test]
+    fn a_backlog_behind_a_waking_link_is_a_queue() {
+        // After 500 ms without packets the screen sends 10 Mbps, one packet a millisecond, on a
+        // 10 Mbps link with 10 ms one way. The link carries nothing for the first 300 ms of it
+        // and then one packet a millisecond, so a backlog of 300 ms stays. Only the packets that
+        // reached the link before it carried the first one may count as held for a wake-up.
+        let mut sim = Sim::new(4.0, 25.0);
+        let mut time_ms = 1000.0;
+        sim.ramp_to_desired(&mut time_ms, 10.0);
+        time_ms += 500.0;
+        let resume_ms = time_ms;
+        let mut link_free_ms = resume_ms + 300.0;
+        let mut highest_queue_ms: f64 = 0.0;
+        for _ in 0..20 {
+            let packets: Vec<_> = (0..50)
+                .map(|i| {
+                    let send_ms = time_ms + f64::from(i);
+                    link_free_ms = link_free_ms.max(send_ms + 10.0) + 1.0;
+                    (sim.send(send_ms, 1250), Some(link_free_ms))
+                })
+                .collect();
+            time_ms += 50.0;
+            // Feedback reports what arrived, which ends 300 ms behind the sender.
+            sim.feedback(time_ms + 310.0, &packets);
+            highest_queue_ms = highest_queue_ms.max(sim.bwe.queue_ms());
+        }
+        assert!(highest_queue_ms >= 250.0, "queue {highest_queue_ms}");
+    }
+
+    #[test]
     fn a_deep_cut_climbs_back_while_delivery_keeps_up() {
         // 20 Mbps delivered on a path with 10 ms one way, then a cut from 30 to 4 Mbps. Frames
         // fill the estimate, and the path delivers them.
@@ -1784,14 +1929,16 @@ mod test {
 
     #[test]
     fn a_slowly_growing_queue_is_no_route_change() {
+        // The link stays busy, packets sent every 10 ms leave it every 10.4 ms, and the queue
+        // grows by 200 ms over 5 s.
         let mut sim = Sim::new(4.0, 20.0);
         let mut time_ms = 1000.0;
         let mut arrival_ms = 1020.0;
-        for _ in 0..=100 {
+        for _ in 0..=500 {
             let seq = sim.send(time_ms, 1200);
             sim.feedback(time_ms, &[(seq, Some(arrival_ms))]);
-            time_ms += 50.0;
-            arrival_ms += 52.0;
+            time_ms += 10.0;
+            arrival_ms += 10.4;
         }
         assert!(sim.bwe.queue_ms() >= 180.0, "{}", sim.bwe.queue_ms());
     }
