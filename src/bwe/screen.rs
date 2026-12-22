@@ -99,6 +99,8 @@ const DELIVERED_RATE_AGE: Duration = Duration::from_secs(5);
 /// The rate up to which the estimate may grow while a still screen sends next to nothing.
 const STILL_SCREEN_BPS: f64 = 2_000_000.0;
 
+/// A longer queue delay comes from a stall of the link.
+const STALL_QUEUE_MS: f64 = 200.0;
 /// A cut below this fraction of the estimate before it is a deep cut.
 const DEEP_CUT: f64 = 0.66;
 /// After a deep cut the estimate may climb back to this fraction of the rate delivered before it.
@@ -107,6 +109,16 @@ const DEEP_CUT_RETURN: f64 = 0.85;
 const DEEP_CUT_WINDOW: Duration = Duration::from_secs(5);
 /// Growth per second of the climb back. Feedback every 50 ms then raises it by 7 percent a step.
 const DEEP_CUT_GROWTH: f64 = 4.0;
+
+/// Span over which a queue must drain once the sender slowed down, if the sender built it.
+const FOREIGN_QUEUE_WINDOW: Duration = Duration::from_secs(1);
+/// A foreign queue never falls below this delay within a window.
+const FOREIGN_QUEUE_MS: f64 = 25.0;
+/// How long the highest delivered rate counts, at least. It outlasts a stay at the lowest
+/// estimate, where the sender cannot back off any further.
+const PEAK_RATE_AGE: Duration = Duration::from_secs(15);
+/// The queue counts as gone after this many windows in a row that saw it nearly empty.
+const FOREIGN_QUEUE_CLEAR_WINDOWS: u32 = 3;
 
 /// Estimator state that decides how the delay target moves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,6 +194,7 @@ pub(crate) struct ScreenContentEstimator {
     groups: PacketGroups,
     trendline: Trendline,
     queue: Option<QueueDelay>,
+    foreign_queue: ForeignQueue,
     round_trip: Option<RoundTrip>,
 
     rate_state: RateState,
@@ -228,6 +241,7 @@ impl ScreenContentEstimator {
             groups: PacketGroups::default(),
             trendline: Trendline::new(),
             queue: None,
+            foreign_queue: ForeignQueue::default(),
             round_trip: None,
             rate_state: RateState::Increase,
             had_overuse: false,
@@ -420,6 +434,11 @@ impl ScreenContentEstimator {
                 lost, late, "screen content feedback with missing packets"
             );
         }
+        if self.queue.is_some() && self.acked_bps > 0.0 {
+            let queue_ms = self.queue_ms();
+            self.foreign_queue
+                .update(queue_ms, self.sent.bps, self.acked_bps, self.loss_rate, now);
+        }
         self.update_delay_target(now);
         self.update_loss_target(received, lost, now);
         self.update_target(now);
@@ -484,6 +503,14 @@ impl ScreenContentEstimator {
             .is_some_and(|queue| queue.is_changing(now));
         let semi_idle = self.is_semi_idle(now);
         let rate_gap = queue_signal && !recent_idle && self.has_severe_rate_gap();
+
+        // Backing off from a queue that other traffic keeps full shortens nothing and only gives
+        // up bandwidth, so growth goes on until loss, a rate gap or an even longer queue.
+        if self.foreign_queue.explains(queue_ms) && !rate_gap {
+            self.trendline.usage = Usage::Normal;
+            self.grow(now, dt, wan);
+            return;
+        }
 
         let queue_overuse = !idle && queue_signal && ((!semi_idle && queue_ms > 95.0) || rate_gap);
         if self.trendline.usage == Usage::Overuse || queue_overuse {
@@ -686,6 +713,12 @@ impl ScreenContentEstimator {
             }
         }
 
+        // The cuts before other traffic was recognized gave up bandwidth for nothing.
+        if self.foreign_queue.explains(queue_ms) && self.loss_rate < 0.02 {
+            let goal = 0.5 * self.foreign_queue.peak_bps();
+            next = next.max((self.delay_target * DEEP_CUT_GROWTH.powf(dt)).min(goal));
+        }
+
         let acked = self.acked_bps;
         if acked > 0.0 {
             let low_rate_cap = (4.0 * acked + STILL_SCREEN_BPS).min(12_000_000.0);
@@ -841,6 +874,7 @@ impl ScreenContentEstimator {
             && self.had_overuse
             && queue_signal
             && deep_queue
+            && !self.foreign_queue.explains(queue_ms)
         {
             let factor = if queue_ms > 150.0 { 0.35 } else { 0.55 };
             let mut reference = if self.acked_bps > 0.0 {
@@ -1357,6 +1391,122 @@ impl QueueDelay {
     }
 }
 
+/// Tells a queue that other traffic keeps full from one the sender built itself. A queue the
+/// sender built drains once it sends less than the path delivered before. One that stays while
+/// everything sent still arrives belongs to other traffic, such as a download on the same link.
+#[derive(Default)]
+struct ForeignQueue {
+    window: Option<QueueWindow>,
+    /// The highest acknowledged rate since the queue built up, of the current and the previous `PEAK_RATE_AGE`.
+    peak_acked_bps: f64,
+    previous_peak_acked_bps: f64,
+    peak_start: Option<Instant>,
+    /// The highest queue delay of the window that recognized the queue, none without one.
+    recognized_ms: Option<f64>,
+    clear_windows: u32,
+}
+
+struct QueueWindow {
+    start: Instant,
+    lowest_ms: [f64; 2],
+    highest_ms: f64,
+    sent_sum: f64,
+    acked_sum: f64,
+    peak_acked_bps: f64,
+    samples: u32,
+    lossy: bool,
+}
+
+impl ForeignQueue {
+    fn update(&mut self, queue_ms: f64, sent: f64, acked: f64, loss_rate: f64, now: Instant) {
+        let window = self.window.get_or_insert(QueueWindow {
+            start: now,
+            lowest_ms: [f64::MAX; 2],
+            highest_ms: 0.0,
+            sent_sum: 0.0,
+            acked_sum: 0.0,
+            peak_acked_bps: 0.0,
+            samples: 0,
+            lossy: false,
+        });
+        let elapsed = now - window.start;
+        let half = usize::from(elapsed >= FOREIGN_QUEUE_WINDOW / 2);
+        window.lowest_ms[half] = window.lowest_ms[half].min(queue_ms);
+        window.highest_ms = window.highest_ms.max(queue_ms);
+        window.sent_sum += sent;
+        window.acked_sum += acked;
+        window.peak_acked_bps = window.peak_acked_bps.max(acked);
+        window.samples += 1;
+        window.lossy |= loss_rate >= 0.05;
+        if elapsed < FOREIGN_QUEUE_WINDOW {
+            return;
+        }
+        let Some(window) = self.window.take() else {
+            return;
+        };
+
+        let [first_ms, second_ms] = window.lowest_ms;
+        let lowest_ms = first_ms.min(second_ms);
+        self.update_peak(lowest_ms, window.peak_acked_bps, now);
+        let sent = window.sent_sum / f64::from(window.samples);
+        let backed_off = sent <= 0.85 * self.peak_bps();
+        let keeps_up = window.acked_sum >= 0.8 * window.sent_sum && !window.lossy;
+        // At 85 percent of the path's rate, a queue of the sender shrinks by 150 ms a second.
+        let stays = lowest_ms >= FOREIGN_QUEUE_MS
+            && first_ms.max(second_ms) < STALL_QUEUE_MS
+            && second_ms >= 0.6 * first_ms;
+        if backed_off && keeps_up && stays {
+            if self.recognized_ms.is_none() {
+                debug!(
+                    lowest_ms,
+                    highest_ms = window.highest_ms,
+                    sent_kbps = (sent / 1000.0) as u64,
+                    peak_kbps = (self.peak_bps() / 1000.0) as u64,
+                    "screen content estimate ignores a queue of other traffic"
+                );
+            }
+            self.recognized_ms = Some(window.highest_ms.min(STALL_QUEUE_MS));
+            self.clear_windows = 0;
+        } else if lowest_ms < 10.0 {
+            self.clear_windows += 1;
+            if self.clear_windows >= FOREIGN_QUEUE_CLEAR_WINDOWS && self.recognized_ms.is_some() {
+                debug!("screen content estimate follows the queue again");
+                self.recognized_ms = None;
+            }
+        } else {
+            self.clear_windows = 0;
+        }
+    }
+
+    /// Rates delivered before the queue say nothing about the path with it, so the peak starts
+    /// over whenever the queue was nearly empty.
+    fn update_peak(&mut self, lowest_ms: f64, acked_bps: f64, now: Instant) {
+        if lowest_ms < FOREIGN_QUEUE_MS {
+            self.peak_acked_bps = 0.0;
+            self.previous_peak_acked_bps = 0.0;
+            self.peak_start = Some(now);
+            return;
+        }
+        let peak_start = *self.peak_start.get_or_insert(now);
+        if now - peak_start >= PEAK_RATE_AGE {
+            self.previous_peak_acked_bps = std::mem::take(&mut self.peak_acked_bps);
+            self.peak_start = Some(now);
+        }
+        self.peak_acked_bps = self.peak_acked_bps.max(acked_bps);
+    }
+
+    fn peak_bps(&self) -> f64 {
+        self.peak_acked_bps.max(self.previous_peak_acked_bps)
+    }
+
+    /// Whether other traffic accounts for a queue delay. A queue well above the one recognized
+    /// is the sender's own on top of it.
+    fn explains(&self, queue_ms: f64) -> bool {
+        self.recognized_ms
+            .is_some_and(|recognized_ms| queue_ms < (1.5 * recognized_ms).max(recognized_ms + 50.0))
+    }
+}
+
 /// The minimum round trip of the current and the previous 5 s window. A window that ends after
 /// 10 s without samples drops the older minimum, so a path change shows within one window.
 struct RoundTrip {
@@ -1676,6 +1826,42 @@ mod test {
 
     #[test]
     fn a_slow_bottleneck_below_a_semi_idle_rate_backs_off() {
+        backs_off_from_a_slow_bottleneck();
+    }
+
+    #[test]
+    fn a_download_that_keeps_the_queue_full_leaves_bandwidth_to_the_stream() {
+        let mut sim = Sim::new(4.0, 50.0);
+        let mut time_ms = 1000.0;
+        sim.ramp_to_desired(&mut time_ms, 5.0);
+
+        // The download holds the queue between 70 and 110 ms for 30 s, whatever the stream
+        // sends, and the stream uses its estimate up to 6 Mbps.
+        let start_ms = time_ms;
+        while time_ms < start_ms + 30_000.0 {
+            let bps = (sim.bwe.target * 0.9).min(6_000_000.0);
+            let count = (bps * 0.05 / 8.0 / 1200.0).ceil() as u32;
+            let packets: Vec<_> = (0..count)
+                .map(|i| {
+                    let send_ms = time_ms + f64::from(i) * 50.0 / f64::from(count);
+                    let phase = (send_ms - start_ms) / 700.0 * std::f64::consts::TAU;
+                    let queue_ms = 90.0 + 20.0 * phase.sin();
+                    (sim.send(send_ms, 1200), Some(send_ms + 5.0 + queue_ms))
+                })
+                .collect();
+            time_ms += 50.0;
+            sim.feedback(time_ms + 100.0, &packets);
+        }
+        assert!(sim.target_mbps() >= 4.0, "{}", sim.target_mbps());
+    }
+
+    #[test]
+    fn a_queue_of_the_sender_is_not_foreign() {
+        let sim = backs_off_from_a_slow_bottleneck();
+        assert!(sim.bwe.foreign_queue.recognized_ms.is_none());
+    }
+
+    fn backs_off_from_a_slow_bottleneck() -> Sim {
         let mut sim = Sim::new(4.0, 25.0);
         let mut time_ms = 1000.0;
         let one_way_ms = 15.0;
@@ -1699,6 +1885,7 @@ mod test {
         }
         assert!(sim.bwe.had_overuse);
         assert!(sim.target_mbps() <= 4.0, "{}", sim.target_mbps());
+        sim
     }
 
     #[test]
