@@ -57,6 +57,7 @@ pub struct RtcConfig {
     pub(crate) twcc_send_history: usize,
     pub(crate) sctp_max_buffered_amount: usize,
     pub(crate) sctp_max_message_size: u32,
+    pub(crate) sctp_min_rto: Duration,
     pub(crate) rtp_mode: bool,
     pub(crate) enable_raw_packets: bool,
     pub(crate) dtls_version: DtlsVersion,
@@ -875,6 +876,33 @@ impl RtcConfig {
         self.sctp_max_message_size
     }
 
+    /// Sets the least time before data channel data without an acknowledgement is sent again.
+    ///
+    /// SCTP derives this timeout from the measured round trip time and never goes below this
+    /// minimum. It doubles after each further timeout. A lost message that no other data follows
+    /// waits for it, so a lower minimum helps small, interactive messages such as key presses.
+    ///
+    /// The remote peer can hold an acknowledgement back for 200 ms. A minimum below that plus the
+    /// round trip time sends data again that has arrived.
+    ///
+    /// Defaults to 1 second.
+    pub fn set_sctp_min_rto(mut self, min_rto: Duration) -> Self {
+        self.sctp_min_rto = min_rto;
+        self
+    }
+
+    /// Returns the least time before data channel data without an acknowledgement is sent again.
+    ///
+    /// ```
+    /// # use std::time::Duration;
+    /// # use str0m::RtcConfig;
+    /// // Defaults to 1 second.
+    /// assert_eq!(RtcConfig::new().sctp_min_rto(), Duration::from_secs(1));
+    /// ```
+    pub fn sctp_min_rto(&self) -> Duration {
+        self.sctp_min_rto
+    }
+
     /// Make the entire Rtc be in RTP mode.
     ///
     /// This means all media, read from [`RtpPacket`][crate::rtp::RtpPacket] and written to
@@ -1067,6 +1095,7 @@ impl Default for RtcConfig {
             twcc_send_history: 1000,
             sctp_max_buffered_amount: crate::sctp::DEFAULT_MAX_BUFFERED_AMOUNT,
             sctp_max_message_size: crate::sctp::LOCAL_MAX_MESSAGE_SIZE,
+            sctp_min_rto: crate::sctp::DEFAULT_MIN_RTO,
             rtp_mode: false,
             enable_raw_packets: false,
             dtls_version: DtlsVersion::Dtls12,

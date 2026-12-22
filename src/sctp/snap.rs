@@ -3,17 +3,21 @@
 //! See [draft-hancke-tsvwg-snap](https://datatracker.ietf.org/doc/draft-hancke-tsvwg-snap/).
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use base64ct::{Base64, Encoding};
 use sctp_proto::{ClientConfig, TransportConfig, generate_snap_token};
 
-use super::{LOCAL_MAX_MESSAGE_SIZE, SctpError as Error};
+use super::{DEFAULT_MIN_RTO, LOCAL_MAX_MESSAGE_SIZE, SctpError as Error};
 
 /// Build the WebRTC transport config with unlimited retransmits.
 ///
 /// For WebRTC, we never want to give up retransmitting init and data packets.
 /// The connectivity is in ICE, and SCTP should not give up until ICE gives up.
-pub(super) fn webrtc_transport_config(local_max_message_size: u32) -> Arc<TransportConfig> {
+pub(super) fn webrtc_transport_config(
+    local_max_message_size: u32,
+    min_rto: Duration,
+) -> Arc<TransportConfig> {
     let max_receive_message_size = if local_max_message_size == 0 {
         u32::MAX
     } else {
@@ -24,6 +28,7 @@ pub(super) fn webrtc_transport_config(local_max_message_size: u32) -> Arc<Transp
     let max_receive_buffer_size = max_receive_message_size.max(1024 * 1024);
     Arc::new(
         TransportConfig::default()
+            .with_rto_min_ms(min_rto.as_millis() as u64)
             .with_max_init_retransmits(None)
             .with_max_data_retransmits(None)
             .with_max_receive_buffer_size(max_receive_buffer_size)
@@ -70,7 +75,7 @@ pub struct SctpInitData {
 impl Default for SctpInitData {
     fn default() -> Self {
         SctpInitData {
-            transport: webrtc_transport_config(LOCAL_MAX_MESSAGE_SIZE),
+            transport: webrtc_transport_config(LOCAL_MAX_MESSAGE_SIZE, DEFAULT_MIN_RTO),
             local_init: None,
             remote_init: None,
         }
@@ -162,9 +167,13 @@ impl SctpInitData {
     /// Build a `ClientConfig` from this data, consuming it.
     ///
     /// Only used internally by [`super::RtcSctp::init()`] to feed sctp-proto.
-    pub(crate) fn into_client_config(self, local_max_message_size: u32) -> ClientConfig {
+    pub(crate) fn into_client_config(
+        self,
+        local_max_message_size: u32,
+        min_rto: Duration,
+    ) -> ClientConfig {
         let mut config = ClientConfig::new();
-        config.transport = webrtc_transport_config(local_max_message_size);
+        config.transport = webrtc_transport_config(local_max_message_size, min_rto);
         match (self.local_init, self.remote_init) {
             (Some(local), Some(remote)) => {
                 config = config.with_snap(local.into(), remote.into());

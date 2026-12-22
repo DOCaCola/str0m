@@ -1,6 +1,7 @@
 # Unreleased
 
   * Configure the size of the TWCC send history with `RtcConfig::set_twcc_send_history`
+  * Configure the minimum SCTP retransmission timeout with `RtcConfig::set_sctp_min_rto`
   * Drain bundled OpenSSL DTLS records and bound unread input #1221
   * Skip frame-mode media scans during timeout and poll in `rtp_mode` #1232
   * Drop oversized OpenSSL DTLS datagrams so queued output can proceed #1228

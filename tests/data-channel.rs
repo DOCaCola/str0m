@@ -1,7 +1,7 @@
 use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 
-use netem::NetemConfig;
+use netem::{NetemConfig, Probability, RandomLoss};
 use str0m::channel::{ChannelConfig, ChannelId};
 use str0m::{Event, Input, Output, Rtc, RtcConfig, RtcError};
 
@@ -930,5 +930,56 @@ pub fn channel_config_with_protocol() -> Result<(), RtcError> {
     assert_eq!(l_config.protocol, custom_protocol);
     assert_eq!(r_config.protocol, custom_protocol);
 
+    Ok(())
+}
+
+/// How long a message takes to arrive when its first transmission is lost and
+/// no other data follows it.
+fn delay_of_lost_message(min_rto: Duration) -> Result<Duration, RtcError> {
+    init_crypto_default();
+    let now = Instant::now();
+    let config = || RtcConfig::new().set_sctp_min_rto(min_rto);
+    let (mut l, mut r) = connect_l_r_with_rtc(config().build(now), config().build(now));
+    let channel = l.direct_api().create_data_channel(ChannelConfig::default());
+    let settled = l.last + Duration::from_secs(5);
+    while l.last < settled {
+        // Regular messages give the association a measured round trip time.
+        if let Some(mut open) = l.channel(channel) {
+            open.write(true, b"settle")?;
+        }
+        progress(&mut l, &mut r)?;
+    }
+    let quiet = l.last + Duration::from_secs(2);
+    while l.last < quiet {
+        progress(&mut l, &mut r)?;
+    }
+
+    r.events.clear();
+    r.set_netem(NetemConfig::new().loss(RandomLoss::new(Probability::ONE)));
+    let sent = l.last;
+    l.channel(channel).unwrap().write(true, b"key")?;
+    while l.last < sent + Duration::from_millis(50) {
+        progress(&mut l, &mut r)?;
+    }
+    r.set_netem(NetemConfig::new());
+
+    while l.last < sent + Duration::from_secs(5) {
+        progress(&mut l, &mut r)?;
+        for (at, event) in &r.events {
+            if matches!(event, Event::ChannelData(data) if data.data == b"key") {
+                return Ok(at.duration_since(sent));
+            }
+        }
+    }
+    panic!("the message did not arrive");
+}
+
+#[test]
+fn data_channel_min_rto_bounds_the_wait_for_a_lost_message() -> Result<(), RtcError> {
+    let default = delay_of_lost_message(RtcConfig::new().sctp_min_rto())?;
+    let lowered = delay_of_lost_message(Duration::from_millis(300))?;
+    assert!(default >= Duration::from_millis(900), "{default:?}");
+    assert!(lowered >= Duration::from_millis(250), "{lowered:?}");
+    assert!(lowered <= Duration::from_millis(400), "{lowered:?}");
     Ok(())
 }
