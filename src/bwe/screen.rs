@@ -7,12 +7,13 @@
 //! across idle periods and ignores delay noise while the sender is nearly idle. It grows without
 //! sending probe packets, bounded by a multiple of the acknowledged rate that never lowers the
 //! estimate. After a shallow queue overflows, a separate limit holds the target near the delivered
-//! rate and rises as low-loss feedback arrives under load. After a cut to less than two thirds of
-//! the estimate, the estimate climbs back to 85 percent of the rate delivered before the cut within
-//! seconds, as long as the sender fills it and delivery keeps up on a calm path. libwebrtc sends a
-//! probe at 85 percent of the earlier estimate after such a drop. Here the frames themselves carry
-//! the test, and the delivered rate keeps an estimate that outgrew the path while the screen sent
-//! little from setting the goal.
+//! rate and rises as low-loss feedback arrives under load. A still screen gives no such feedback,
+//! so after 5 s below the estimate the limit leaves room for the 2 Mbps that a still screen may
+//! grow to. After a cut to less than two thirds of the estimate, the estimate climbs back to 85
+//! percent of the rate delivered before the cut within seconds, as long as the sender fills it and
+//! delivery keeps up on a calm path. libwebrtc sends a probe at 85 percent of the earlier estimate
+//! after such a drop. Here the frames themselves carry the test, and the delivered rate keeps an
+//! estimate that outgrew the path while the screen sent little from setting the goal.
 //!
 //! Its signals are:
 //!
@@ -92,6 +93,11 @@ const SHALLOW_QUEUE_MS: f64 = 100.0;
 const MIN_BURST_BYTES: f64 = 2400.0;
 /// Time under load to probe from 90 to 110 percent of the delivered rate.
 const SHALLOW_RECOVERY: Duration = Duration::from_secs(2);
+/// After the sender left the estimate unused for this long, a delivered rate counts as at least
+/// [`STILL_SCREEN_BPS`].
+const DELIVERED_RATE_AGE: Duration = Duration::from_secs(5);
+/// The rate up to which the estimate may grow while a still screen sends next to nothing.
+const STILL_SCREEN_BPS: f64 = 2_000_000.0;
 
 /// A cut below this fraction of the estimate before it is a deep cut.
 const DEEP_CUT: f64 = 0.66;
@@ -118,6 +124,8 @@ struct ShallowQueue {
     /// Delivery measured at the loss cut while the sender used its estimate, zero when the cut
     /// gave no sample of the path's capacity.
     delivered_bps: f64,
+    /// The latest time the sender used the estimate.
+    loaded_at: Instant,
     clean: Duration,
 }
 
@@ -680,9 +688,9 @@ impl ScreenContentEstimator {
 
         let acked = self.acked_bps;
         if acked > 0.0 {
-            let low_rate_cap = (4.0 * acked + 2_000_000.0).min(12_000_000.0);
-            let clean_cap =
-                ((4.0 - 2.25 * wan) * acked + 2_000_000.0 - 1_000_000.0 * wan).max(low_rate_cap);
+            let low_rate_cap = (4.0 * acked + STILL_SCREEN_BPS).min(12_000_000.0);
+            let clean_cap = ((4.0 - 2.25 * wan) * acked + STILL_SCREEN_BPS - 1_000_000.0 * wan)
+                .max(low_rate_cap);
             let cap = if !self.had_overuse && self.loss_rate < 0.05 {
                 clean_cap
             } else if self.loss_rate < 0.06 {
@@ -697,8 +705,16 @@ impl ScreenContentEstimator {
         }
         // The sender spends the estimate on new frames. Holding their rate
         // below delivery lets queued frames and repairs drain after a loss.
-        if let Some(queue) = self.shallow_queue.filter(|q| q.delivered_bps > 0.0) {
-            next = next.min(queue.growth_limit());
+        if let Some(queue) = &mut self.shallow_queue {
+            if queue.delivered_bps > 0.0 {
+                // Only traffic that uses the estimate can show more room, and a still screen
+                // sends too little for that. Loss at a low estimate would then hold it there
+                // until the next motion, which would start at that rate.
+                if now - queue.loaded_at > DELIVERED_RATE_AGE {
+                    queue.delivered_bps = queue.delivered_bps.max(STILL_SCREEN_BPS);
+                }
+                next = next.min(queue.growth_limit());
+            }
         }
         self.delay_target = self.clamp(next);
         self.last_rate_update = Some(now);
@@ -725,6 +741,9 @@ impl ScreenContentEstimator {
             // If delivery keeps up and delay stays low, pause a probe until
             // the next low-loss window instead of starting it over.
             let falling_behind = self.acked_bps < 0.9 * self.sent.bps;
+            if loaded {
+                queue.loaded_at = now;
+            }
             let loss_overuse = loss_rate > 0.08 || (loss_rate >= 0.02 && falling_behind);
             if loss_overuse || queue_ms >= queue.clean_delay_ms(self.target) {
                 queue.clean = Duration::ZERO;
@@ -781,6 +800,7 @@ impl ScreenContentEstimator {
                     self.shallow_queue = Some(ShallowQueue {
                         burst_bytes: (burst / 2.0).max(MIN_BURST_BYTES),
                         delivered_bps,
+                        loaded_at: now,
                         clean: Duration::ZERO,
                     });
                 }
@@ -2042,6 +2062,7 @@ mod test {
         bwe.shallow_queue = Some(ShallowQueue {
             burst_bytes: 4000.0,
             delivered_bps: 4e6,
+            loaded_at: Instant::now(),
             clean: Duration::ZERO,
         });
         assert_eq!(bwe.pacing(), (Bitrate::mbps(5), DataSize::bytes(4000)));
@@ -2102,6 +2123,7 @@ mod test {
         sim.bwe.shallow_queue = Some(ShallowQueue {
             burst_bytes: 6144.0,
             delivered_bps: 1.5e6,
+            loaded_at: sim.at(1000.0),
             clean: Duration::ZERO,
         });
         let mut now_ms = 1000.0;
@@ -2157,6 +2179,7 @@ mod test {
         sim.bwe.shallow_queue = Some(ShallowQueue {
             burst_bytes: 4000.0,
             delivered_bps: 4e6,
+            loaded_at: sim.at(1000.0),
             clean: ms(500.0),
         });
         sim.bwe.acked_bps = 4e6;
@@ -2208,16 +2231,53 @@ mod test {
     }
 
     #[test]
+    fn a_quiet_screen_recovers_from_loss_at_the_floor() {
+        let mut sim = Sim::new(4.0, 50.0);
+        let mut now_ms = 1000.0;
+        // Motion that fills the estimate while a VPN tunnel stalls and drops half of it.
+        for _ in 0..40 {
+            let packets = (sim.bwe.target * 0.25 / 8.0 / 1250.0).ceil().max(20.0);
+            let packets: Vec<_> = (0..packets as u32)
+                .map(|i| {
+                    let send = now_ms + f64::from(i) * 250.0 / packets;
+                    let arrived = i % 2 == 0;
+                    (sim.send(send, 1250), arrived.then_some(send + 20.0))
+                })
+                .collect();
+            now_ms += 250.0;
+            sim.feedback(now_ms + 20.0, &packets);
+        }
+        assert!(sim.target_mbps() <= 0.5, "{}", sim.target_mbps());
+        assert!(sim.bwe.shallow_queue.unwrap().delivered_bps > 0.0);
+
+        // The path is clean again, and the still screen sends 100 kbps.
+        for _ in 0..100 {
+            let seq = sim.send(now_ms, 1250);
+            sim.feedback(now_ms + 40.0, &[(seq, Some(now_ms + 20.0))]);
+            now_ms += 100.0;
+        }
+        assert!(sim.target_mbps() >= 1.7, "{}", sim.target_mbps());
+        // The next motion still starts with small bursts.
+        assert!(sim.bwe.shallow_queue.is_some());
+
+        // Motion that gets through ends the hold.
+        sim.ramp_to_desired(&mut now_ms, 20.0);
+        assert!(sim.bwe.shallow_queue.is_none());
+        assert!(sim.target_mbps() >= 5.0, "{}", sim.target_mbps());
+    }
+
+    #[test]
     fn a_shallow_queue_recovers_only_when_more_traffic_gets_through() {
         let mut sim = Sim::new(4.0, 20.0);
         sim.bwe.shallow_queue = Some(ShallowQueue {
             burst_bytes: 4000.0,
             delivered_bps: 4e6,
+            loaded_at: sim.at(1000.0),
             clean: Duration::ZERO,
         });
         let mut now_ms = 1000.0;
-        // Sparse updates on an idle screen cannot establish more capacity.
-        for _ in 0..10 {
+        // Sparse updates on an idle screen cannot establish more capacity within 5 s.
+        for _ in 0..6 {
             let seq = sim.send(now_ms, 1200);
             sim.feedback(now_ms + 10.0, &[(seq, Some(now_ms + 5.0))]);
             now_ms += 500.0;
