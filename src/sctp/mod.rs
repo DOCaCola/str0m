@@ -35,6 +35,11 @@ pub(crate) use random::{check as check_random, install as install_random};
 /// Configured by `RtcConfig::set_sctp_max_buffered_amount`.
 pub(crate) const DEFAULT_MAX_BUFFERED_AMOUNT: usize = 128 * 1024;
 
+/// Default least time before unacknowledged data is sent again, from RFC 9260.
+///
+/// Configured by `RtcConfig::set_sctp_min_rto`.
+pub(crate) const DEFAULT_MIN_RTO: Duration = Duration::from_secs(1);
+
 /// Default maximum message size we advertise in SDP (what we can receive).
 pub const LOCAL_MAX_MESSAGE_SIZE: u32 = 256 * 1024;
 
@@ -65,6 +70,7 @@ pub(crate) struct RtcSctp {
     snap_init: Option<SctpInitData>,
     /// Bytes that can be buffered across all streams before `available()` is 0.
     max_buffered_amount: usize,
+    min_rto: Duration,
     #[cfg(test)]
     max_payload_size: usize,
 }
@@ -303,7 +309,7 @@ impl RtcSctp {
         #[cfg(test)]
         let max_payload_size = max_payload;
         let mut server_config = ServerConfig::default();
-        server_config.transport = webrtc_transport_config(local_max_message_size);
+        server_config.transport = webrtc_transport_config(local_max_message_size, DEFAULT_MIN_RTO);
         let endpoint = Endpoint::new(Arc::new(config), Some(Arc::new(server_config)));
         let fake_addr = "1.1.1.1:5000".parse().unwrap();
 
@@ -324,6 +330,7 @@ impl RtcSctp {
             snap_enabled: false,
             snap_init: None,
             max_buffered_amount: DEFAULT_MAX_BUFFERED_AMOUNT,
+            min_rto: DEFAULT_MIN_RTO,
             #[cfg(test)]
             max_payload_size,
         }
@@ -374,7 +381,7 @@ impl RtcSctp {
                 )));
             }
 
-            let config = snap_data.into_client_config(self.local_max_message_size);
+            let config = snap_data.into_client_config(self.local_max_message_size, self.min_rto);
             debug!(
                 "New {} association (out-of-band: true)",
                 if client { "local" } else { "server" },
@@ -397,7 +404,8 @@ impl RtcSctp {
             set_state(&mut self.state, RtcSctpState::Established);
         } else if client {
             // Normal client path: initiate the SCTP association.
-            let config = SctpInitData::default().into_client_config(self.local_max_message_size);
+            let config = SctpInitData::default()
+                .into_client_config(self.local_max_message_size, self.min_rto);
 
             debug!("New local association (out-of-band: false)");
             let (handle, mut assoc) = self
@@ -432,6 +440,15 @@ impl RtcSctp {
 
     pub fn set_max_buffered_amount(&mut self, max_buffered_amount: usize) {
         self.max_buffered_amount = max_buffered_amount;
+    }
+
+    /// Applies to associations that start after this call.
+    pub fn set_min_rto(&mut self, min_rto: Duration) {
+        self.min_rto = min_rto;
+        let mut server_config = ServerConfig::default();
+        server_config.transport = webrtc_transport_config(self.local_max_message_size, min_rto);
+        self.endpoint
+            .set_server_config(Some(Arc::new(server_config)));
     }
 
     /// Whether local offers should opt in to SNAP.
